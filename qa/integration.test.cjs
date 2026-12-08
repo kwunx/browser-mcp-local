@@ -1,0 +1,262 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const {launch} = require('./launch.cjs');
+
+// Only the fixture's match patterns change. No request is sent to the production address.
+const url = 'http://harness.test/auth/cloud/dsh/';
+const fixture = `<!doctype html><meta charset="utf-8">
+<style>button,textarea{font-size:20px}form{position:fixed;bottom:24px}textarea{width:600px}main{white-space:pre-wrap;max-width:750px}</style>
+<main data-conversation-id="conv1"></main>
+<form><textarea data-composer-input></textarea><button data-send>发送</button></form>
+<script>
+  window.sent = [];
+  window.add = (role, raw, streaming=false) => {
+    const el = document.createElement('div');
+    el.dataset.messageAuthorRole = role;
+    el.dataset.streaming = String(streaming);
+    el.textContent = raw;
+    document.querySelector('main').append(el);
+  };
+  document.querySelector('form').onsubmit = event => {
+    event.preventDefault();
+    const input = document.querySelector('textarea');
+    sent.push(input.value);
+    add('user', input.value);
+    input.value = '';
+  };
+</script>`;
+
+async function setup(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-fixture-'));
+  fs.cpSync(path.resolve(__dirname, '../harness-local/extension'), dir, {recursive:true});
+  const manifest = require(path.join(dir, 'manifest.json'));
+  manifest.content_scripts[0].matches = [url, url + '*'];
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
+  const {context, id, close} = await launch(dir);
+  t.after(close);
+  context.setDefaultTimeout(9000);
+  const errors = [];
+  context.on('weberror', event => errors.push(event.error().message));
+  t.after(() => assert.deepEqual(errors, []));
+  await context.route(url, route => route.fulfill({body:fixture,contentType:'text/html'}));
+  const page = await context.newPage();
+  await page.goto(url);
+  const input = page.locator('textarea');
+  const sent = () => page.evaluate(() => window.sent);
+  const button = (popup, action) => popup.locator('[data-action="' + action + '"]');
+  async function open(text, click = false) {
+    await input.fill(text);
+    const popupPromise = context.waitForEvent('page');
+    if (click) await page.locator('[data-send]').click();
+    else await input.press('Enter');
+    const popup = await popupPromise;
+    await popup.waitForURL('chrome-extension://' + id + '/index.html**');
+    await button(popup, 'pick-file').waitFor();
+    return popup;
+  }
+  async function grant(popup, kind, name = 'welcome.js') {
+    await popup.evaluate(async name => {
+      window.folder = await (await navigator.storage.getDirectory()).getDirectoryHandle('sample', {create:true});
+      window.file = await folder.getFileHandle(name, {create:true});
+      window.write = async text => {
+        const out = await file.createWritable();
+        await out.write(text);
+        await out.close();
+      };
+      await write('hello world\n');
+      window.showDirectoryPicker = async () => folder;
+      window.showOpenFilePicker = async () => [file];
+    }, name);
+    await button(popup, 'pick-' + kind).click();
+    await button(popup, 'confirm').click();
+  }
+  async function waitSent(n) {
+    await page.waitForFunction(size => sent.length >= size, n);
+    const all = await sent();
+    assert.equal(all.length, n, 'unexpected duplicate send');
+    return all.at(-1);
+  }
+  async function reply(data, streaming=false) {
+    await page.evaluate(({data, streaming}) => add('assistant',
+      typeof data === 'string' ? data : JSON.stringify(data), streaming), {data, streaming});
+  }
+  const read = popup => popup.evaluate(async () => (await file.getFile()).text());
+  return {context, page, input, sent, open, grant, waitSent, reply, read, button};
+}
+
+function requests(prompt) {
+  const taskId = JSON.parse(prompt.split('\n').find(line => line.startsWith('{"version"'))).taskId;
+  let id = 0;
+  return (tool, args) => ({version:1, taskId, requestId:'r' + ++id, tool, args});
+}
+
+test('离线扩展 · 取消、停止 Worker、自动读搜、逐项审批、追问、切换会话', async t => {
+  const {context,page,input,sent,open,grant,waitSent,reply,read,button} = await setup(t);
+  await input.fill('什么是本地缓存');
+  await page.locator('[data-send]').click();
+  assert.equal(await waitSent(1), '什么是本地缓存');
+  const question = '帮我修改我电脑上的项目';
+  const first = await open(question, true);
+  await Promise.all([first.waitForEvent('close'), button(first, 'cancel').click()]);
+  assert.equal(await input.inputValue(), question);
+  assert.equal((await sent()).length, 1);
+  const popup = await open(question);
+  await grant(popup, 'directory');
+  const prompt = await waitSent(2);
+  assert.ok(prompt.endsWith(question));
+  const cdp = await context.browser().newBrowserCDPSession();
+  const {targetInfos} = await cdp.send('Target.getTargets');
+  const worker = targetInfos.find(t => t.type === 'service_worker' && t.url.endsWith('/worker.js'));
+  assert.ok((await cdp.send('Target.closeTarget',{targetId:worker.targetId})).success);
+  await cdp.detach();
+  const req = requests(prompt);
+  const path = 'welcome.js';
+  await reply(req('local_list', {path:'.'}), true);
+  await page.waitForTimeout(800);
+  assert.equal((await sent()).length, 2);
+  await page.locator('main > div').last().evaluate(el => { el.dataset.streaming = 'false'; });
+  assert.equal(JSON.parse(await waitSent(3)).result.entries[0].path, path);
+  await reply(req('local_search', {path:'.',query:'world'}));
+  assert.equal(JSON.parse(await waitSent(4)).result.matches[0].line, 1);
+  await reply(req('local_read', {path}));
+  const {version, text} = JSON.parse(await waitSent(5)).result;
+  assert.equal(text, 'hello world\n');
+  await page.waitForFunction(() => document.querySelector('main summary:last-of-type') &&
+    [...document.querySelectorAll('main summary')].some(s => s.textContent.includes('本地操作 3 项')));
+  assert.equal(await page.locator('main details').count(), 2);
+  const edit = (old, replacement) => req('local_edit', {path,version,edits:[{old,new:replacement}]});
+  await reply(edit('world','discard'));
+  await button(popup, 'reject').click();
+  assert.ok(JSON.parse(await waitSent(6)).result.rejected);
+  assert.equal(await read(popup), text);
+  await reply(edit('world','approved'));
+  await button(popup, 'approve').waitFor();
+  await popup.waitForFunction(async () => (await chrome.windows.getCurrent()).state === 'normal');
+  assert.equal(await read(popup), text);
+  await button(popup, 'approve').click();
+  assert.ok(JSON.parse(await waitSent(7)).result.written);
+  assert.equal(await read(popup), 'hello approved\n');
+  await reply(req('local_read', {path}));
+  assert.equal(JSON.parse(await waitSent(8)).result.text, 'hello approved\n');
+  await reply(req('local_create_directory', {path:'src'}));
+  await button(popup, 'approve').click();
+  assert.ok(JSON.parse(await waitSent(9)).result.created);
+  await reply(req('local_create_file', {path:'src/new.js',text:'new file'}));
+  await button(popup, 'approve').click();
+  assert.ok(JSON.parse(await waitSent(10)).result.created);
+  assert.equal(await popup.evaluate(async () => {
+    const src = await folder.getDirectoryHandle('src');
+    return (await (await src.getFileHandle('new.js')).getFile()).text();
+  }), 'new file');
+  await reply('已经修改完成。');
+  await page.waitForTimeout(1100);
+  await input.fill('继续检查一下');
+  await input.press('Enter');
+  const later = requests(await waitSent(11));
+  await reply(later('local_read', {path}));
+  const saved = JSON.parse(await waitSent(12)).result;
+  assert.equal(saved.text, 'hello approved\n');
+  await reply(later('local_edit', {path,version:saved.version,edits:[{old:'hello',new:'hi'}]}));
+  await button(popup, 'approve').waitFor();
+  await page.locator('main').evaluate(el => { el.dataset.conversationId = 'conv2'; });
+  await button(popup,'return-harness').waitFor();
+  assert.equal(await button(popup,'approve').count(), 0);
+  assert.equal(popup.isClosed(), false);
+  assert.equal((await sent()).length, 12);
+});
+
+test('单文件授权、草稿保护、手动接管和审批冲突', async t => {
+  const {page,open,grant,input,waitSent,reply,read,button,sent} = await setup(t);
+  const popup = await open('读取本地我的电脑的桌面文件“新建文件.txt”', true);
+  await grant(popup, 'file', '新建文件.txt');
+  const req = requests(await waitSent(1));
+  await reply(req('local_read', {path:'other.js'}));
+  assert.equal(JSON.parse(await waitSent(2)).ok, false);
+  const path = '新建文件.txt';
+  await input.fill('尚未发送的草稿');
+  await reply(req('local_read', {path}));
+  const transfer = popup.locator('#transfer');
+  await transfer.waitFor();
+  const result = JSON.parse(await transfer.inputValue()).result;
+  assert.equal(result.text, 'hello world\n');
+  assert.equal(await input.inputValue(), '尚未发送的草稿');
+  assert.equal((await sent()).length, 2);
+  await popup.locator('#request').fill(JSON.stringify(req('local_edit',
+    {path, version:result.version, edits:[{old:'world',new:'new'}]})));
+  await button(popup,'manual').click();
+  await button(popup,'approve').waitFor();
+  await popup.evaluate(() => write('external edit\n'));
+  await button(popup,'approve').click();
+  await transfer.waitFor();
+  assert.equal(JSON.parse(await transfer.inputValue()).ok, false);
+  assert.equal(await read(popup), 'external edit\n');
+  assert.equal(await input.inputValue(), '尚未发送的草稿');
+  await page.reload();
+  await page.waitForTimeout(300);
+  await button(popup,'return-harness').waitFor();
+  assert.equal(popup.isClosed(), false);
+});
+test('新会话延迟获得标识、拒绝第二个工作区、云端任务撤销待审批', async t => {
+  const {context,page,open,grant,input,waitSent,reply,button,read} = await setup(t);
+  await page.evaluate(() => {
+    delete document.querySelector('main').dataset.conversationId;
+    document.querySelector('form').addEventListener('submit', () => {
+      setTimeout(() => { document.querySelector('main').dataset.conversationId = 'new-thread-1'; }, 320);
+    }, {once:true});
+  });
+  const popup = await open('帮我检查本地项目');
+  await grant(popup, 'directory');
+  const req = requests(await waitSent(1));
+  const path = 'welcome.js';
+  await reply(req('local_read', {path}));
+  const {version} = JSON.parse(await waitSent(2)).result;
+  // An existing workspace must still be found after Worker memory is lost.
+  const cdp = await context.browser().newBrowserCDPSession();
+  const {targetInfos} = await cdp.send('Target.getTargets');
+  const worker = targetInfos.find(target => target.type === 'service_worker' && target.url.endsWith('/worker.js'));
+  assert.ok((await cdp.send('Target.closeTarget', {targetId:worker.targetId})).success);
+  await cdp.detach();
+  const second = await context.newPage();
+  await second.goto(url);
+  await second.locator('textarea').fill('帮我看另一个本地项目');
+  await second.locator('textarea').press('Enter');
+  await second.waitForTimeout(450);
+  assert.equal(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length, 1);
+  assert.equal(await second.evaluate(() => sent.length), 0);
+  await second.close();
+  await reply(req('local_edit', {path,version,edits:[{old:'world',new:'cloud'}]}));
+  await button(popup,'approve').waitFor();
+  await input.fill('帮我修改云端项目');
+  await page.locator('[data-send]').click();
+  assert.equal(await waitSent(3), '帮我修改云端项目');
+  await button(popup,'approve').waitFor({state:'detached'});
+  assert.equal(await read(popup), 'hello world\n');
+  await Promise.all([popup.waitForEvent('close'), button(popup,'disconnect').click()]);
+});
+
+test('未知编辑器可从页面入口创建手动任务', async t => {
+  const {context,page,grant,button,sent} = await setup(t);
+  await page.locator('form').evaluate(form => form.remove());
+  await page.waitForTimeout(700);
+  const opened = context.waitForEvent('page');
+  const chip = await page.evaluate(() => {
+    const host = [...document.body.children].find(el => el.style.getPropertyValue('right') && el.style.getPropertyValue('bottom'));
+    const rect = host.getBoundingClientRect();
+    return {x:rect.left + 10,y:rect.top + 10};
+  });
+  await page.mouse.click(chip.x,chip.y);
+  const popup = await opened;
+  await grant(popup,'file');
+  await popup.locator('#request').fill('分析这个文件');
+  await button(popup,'manual').click();
+  const transfer = popup.locator('#transfer');
+  const req = requests(await transfer.inputValue());
+  await popup.locator('#request').fill(JSON.stringify(req('local_read',{path:'welcome.js'})));
+  await button(popup,'manual').click();
+  await popup.waitForFunction(() => document.querySelector('#transfer')?.value.startsWith('{'));
+  assert.equal(JSON.parse(await transfer.inputValue()).result.text, 'hello world\n');
+  assert.equal((await sent()).length, 0);
+});

@@ -1,0 +1,332 @@
+// Runs in the extension's isolated world. Only evidence in the active chat DOM
+// is used; the page cannot submit a tool via postMessage or a custom event.
+(() => {
+  'use strict';
+
+  const editors = 'textarea,[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]';
+  const composerBox = '[data-composer],[data-testid="composer"],[data-testid="chat-input"],[data-slot="composer"]';
+  const knownEditors = new WeakSet();
+  const sendLabel = /^(?:发送(?:消息|提问|请求|指令)?|send(?: message)?)(?:\s*[(（\[]?\s*(?:(?:ctrl|cmd|⌘|⇧)\s*\+?\s*)?(?:enter|return|回车(?:发送)?|↵|⏎)\s*[)）\]]?)?$/i;
+  const sendIcon = [
+    '.lucide-arrow-up', '.lucide-send', '.lucide-send-horizontal', '.tabler-icon-arrow-up',
+    '[data-lucide="arrow-up"]', '[data-icon="arrow-up"]', '[data-icon="send"]',
+    '[class*="lucide--arrow-up]"]', '[class*="lucide--send]"]'
+  ].join(',');
+  const roles = ['data-message-author-role', 'data-message-role', 'data-role'];
+  const messages = roles.flatMap(attr => ['user', 'assistant'].map(role => '[' + attr + '="' + role + '"]')).join(',');
+  const generating = '[data-stop-generating],button[aria-label="停止生成"],button[aria-label="Stop generating"],[data-testid="stop-button"]';
+  const folded = new WeakMap();
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let dispatching = false;
+  let transmitting = false;
+  let composing = false;
+
+  function visible(node) {
+    return node.getClientRects().length > 0 && getComputedStyle(node).visibility !== 'hidden';
+  }
+
+  function hasComposerHint(node) {
+    if (knownEditors.has(node)) return true;
+    const hint = /发消息|创建任务|发送消息|输入消息|输入问题|send a message/i;
+    const hints = ['placeholder','data-placeholder','aria-placeholder','aria-label'].map(attr => node.getAttribute(attr));
+    hints.push(node.querySelector('[data-placeholder]')?.getAttribute('data-placeholder'));
+    // Some rich editors render a separate placeholder that vanishes as soon as typing begins.
+    for (const sibling of [node.previousElementSibling, node.nextElementSibling]) {
+      if (sibling && !sibling.matches(editors) && !sibling.querySelector(editors) &&
+          !sibling.matches(messages) && !sibling.querySelector(messages) && sibling.textContent.length < 100) {
+        hints.push(sibling.textContent);
+      }
+    }
+    if (!hints.some(text => text && hint.test(text))) return false;
+    knownEditors.add(node);
+    return true;
+  }
+
+  function composer() {
+    const candidates = [...document.querySelectorAll(editors)].filter(node =>
+      visible(node) && !node.closest(messages) && !node.parentElement?.closest(editors));
+    const specific = candidates.filter(node => node.closest('[data-composer-input]') || hasComposerHint(node));
+    if (specific.length) return specific.length === 1 ? specific[0] : null;
+    const fallback = candidates.filter(node => node.closest(composerBox) ||
+      node.matches('[data-lexical-editor="true"],textarea[placeholder*="消息"],textarea[placeholder*="提问"],textarea[placeholder*="Message"],textarea[placeholder*="输入"]'));
+    return fallback.length === 1 ? fallback[0] : null;
+  }
+
+  function isSender(button, allowIcon) {
+    const labels = ['aria-label', 'title', 'data-tooltip'].map(key => button.getAttribute(key)?.trim()).filter(Boolean);
+    if (labels.length) return labels.some(label => sendLabel.test(label));
+    if (button.matches('[data-send],[data-composer-send]') ||
+        /^(?:composer-)?send(?:-message)?(?:-btn|-button)?$/i.test(button.dataset.testid || '')) return true;
+    if (button.textContent.trim()) return sendLabel.test(button.textContent.trim());
+    return allowIcon && !!button.querySelector(sendIcon);
+  }
+
+  function sender(input) {
+    const box = input.closest('form,' + composerBox);
+    // Scope icon-only controls to the editor. An arrow elsewhere may scroll the transcript.
+    let scope = input.parentElement;
+    for (let i = 0; scope && i < 7; i++, scope = scope.parentElement) {
+      const local = !scope.matches('body,html,main') && !scope.querySelector(messages);
+      const buttons = [...scope.querySelectorAll('button,[role="button"],input[type="submit"]')]
+        .filter(button => !input.contains(button) && !button.closest(messages) && visible(button));
+      const matches = buttons.filter(button => isSender(button, local));
+      if (matches.length) return matches.length === 1 ? matches[0] : null;
+      if (scope === box || !local) {
+        const submits = buttons.filter(button => button.matches('[type="submit"]') &&
+          button.form === scope && !button.hasAttribute('aria-label') && !button.hasAttribute('title'));
+        return submits.length === 1 ? submits[0] : null;
+      }
+    }
+    return null;
+  }
+
+  function diagnostics() {
+    const input = composer();
+    return {editor: !!input, sendButton: !!input && !!sender(input), session: !!session()};
+  }
+
+  function editorText(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
+    if (node.nodeName === 'BR') return '\n';
+    if (node.childNodes.length === 1 && node.firstChild.nodeName === 'BR') return '';
+    return [...node.childNodes].map((child, index) => {
+      const boundary = index && (child.matches?.('p,div') || child.previousSibling?.matches?.('p,div'));
+      return (boundary ? '\n' : '') + editorText(child);
+    }).join('');
+  }
+
+  function read(input = composer()) {
+    if (!input) return '';
+    if (input instanceof HTMLTextAreaElement) return input.value;
+    // Lexical uses a paragraph per line. innerText adds an extra newline between
+    // paragraphs and reports a placeholder <br> as text in an empty editor.
+    return editorText(input);
+  }
+
+  function session() {
+    const ids = new Set();
+    const nodes = document.querySelectorAll('[data-conversation-id],[data-session-id],[data-thread-id]');
+    for (const node of nodes) {
+      if (node.closest('aside,nav,[role="navigation"],[hidden],[aria-hidden="true"],' + messages)) continue;
+      const id = node.dataset.conversationId || node.dataset.sessionId || node.dataset.threadId;
+      if (id?.trim()) ids.add(id.trim());
+    }
+    const url = new URL(location.href);
+    const hash = url.hash.slice(1);
+    for (const query of [url.searchParams, new URLSearchParams(hash.slice(hash.indexOf('?') + 1))]) {
+      for (const key of ['conversationId', 'conversation_id', 'sessionId', 'session_id', 'threadId', 'thread_id', 'chatId', 'chat_id']) {
+        for (const id of query.getAll(key)) if (id.trim()) ids.add(id.trim());
+      }
+    }
+    for (const route of [url.pathname, hash.split('?')[0]]) {
+      const match = route.match(/(?:^|\/)(?:chats?|sessions?|conversations?|threads?|c)\/([\w.-]+)\/?$/i);
+      if (match) ids.add(match[1]);
+    }
+    const [id] = ids;
+    return ids.size === 1 && !/^(new|create|undefined|null|default)$/i.test(id) ? id : null;
+  }
+
+  function intent(text) {
+    const message = text.trim();
+    const object = /文件|目录|项目|工程|代码|源码|文档|脚本|仓库|工作区|配置|文件夹|[\w-]+\.\w+\b/i;
+    if (/云端|云上|云环境|服务器上/.test(message) && object.test(message)) return 'cloud';
+    if (/^(什么是|解释一下|介绍一下|请问什么是)/.test(message)) return 'normal';
+    const local = /本地|本机|电脑[上里中]|我的电脑|桌面[上里中]|硬盘[上里中]|[a-z]:[\\/]|\/(?:home|Users)\//i;
+    return local.test(message) && object.test(message) ? 'local' : 'normal';
+  }
+
+  function onSend(callback) {
+    let handledForm;
+    const listeners = new AbortController();
+    const capture = { capture: true, signal: listeners.signal };
+    window.addEventListener('compositionstart', () => { composing = true; }, capture);
+    window.addEventListener('compositionend', () => { composing = false; }, capture);
+
+    function handle(event) {
+      if (dispatching || !event.isTrusted || event.defaultPrevented || composing) return;
+      if (event.type === 'keydown' && (event.key !== 'Enter' || event.keyCode === 229 ||
+          event.isComposing || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) return;
+      const input = composer();
+      if (!input) return;
+      const form = input.closest('form');
+      if (event.type === 'keydown' && !input.contains(event.target)) return;
+      if (event.type === 'click' && !sender(input)?.contains(event.target)) return;
+      if (event.type === 'submit' && (!form || event.target !== form || handledForm === form)) return;
+      if (form && event.type !== 'submit') {
+        handledForm = form;
+        setTimeout(() => { handledForm = null; }, 0);
+      }
+      const draft = read(input);
+      if (transmitting || (draft.trim() && callback(draft))) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }
+    for (const type of ['keydown', 'click', 'submit']) window.addEventListener(type, handle, capture);
+    return () => listeners.abort();
+  }
+
+  function fill(input, text) {
+    if (input instanceof HTMLTextAreaElement) {
+      // Bypass React's instance setter so its normal input listener sees a change.
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(input, text);
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      return;
+    }
+    const selection = getSelection();
+    selection.selectAllChildren(input);
+    if (!document.execCommand('insertText', false, text)) throw Error('编辑器不支持自动填入，请手动接管。');
+  }
+
+  function timeline() {
+    return [...document.querySelectorAll(messages)].filter(node =>
+      !node.parentElement?.closest(messages) && (folded.has(node) || visible(node)));
+  }
+
+  function author(node) {
+    return roles.map(attr => node.getAttribute(attr)).find(Boolean);
+  }
+
+  function body(node) {
+    return node.querySelector('[data-message-content],[data-message-body]') || node;
+  }
+
+  function matchesText(node, text) {
+    const content = body(node);
+    return [content.textContent, content.innerText].some(value => value?.trim() === text.trim());
+  }
+
+  function busy() {
+    return [...document.querySelectorAll(generating)].some(visible);
+  }
+
+  async function send(text, expectedDraft, valid, beforeClick) {
+    if (transmitting) throw Error('已有消息正在发送。');
+    const input = composer();
+    if (!input || !sender(input)) throw Error('无法确认输入框或发送按钮，请手动接管。');
+    function check(expected) {
+      if (!valid() || input !== composer() || busy()) throw Error('会话或编辑器状态发生变化，已暂停。');
+      if (composing || input.matches(':disabled,[readonly]') ||
+          input.querySelector('img,[contenteditable="false"],[data-lexical-decorator]')) {
+        throw Error('输入框正在编辑或包含附件，请手动接管。');
+      }
+      if (read(input) !== expected) throw Error('输入框内容已变化，已保留草稿。');
+    }
+    let inserted = false, submitted = false;
+    transmitting = true;
+    try {
+      check(expectedDraft);
+      input.focus({ preventScroll: true });
+      check(expectedDraft);
+      if (text !== expectedDraft) {
+        fill(input, text);
+        inserted = true;
+        await delay(70);
+      }
+      check(text);
+      const button = sender(input);
+      if (!button || button.matches(':disabled,[aria-disabled="true"]')) {
+        throw Error('发送按钮不可用，请检查输入框并手动接管。');
+      }
+      const previous = new Set(timeline());
+      beforeClick?.();
+      submitted = true;
+      dispatching = true;
+      try { button.click(); } finally { dispatching = false; }
+      const deadline = Date.now() + 7000;
+      do {
+        if (!valid()) throw Error('连接已变化，请核对发送结果。');
+        const thread = timeline();
+        const candidate = thread.findLast(node => author(node) === 'user');
+        if (candidate && !previous.has(candidate) && matchesText(candidate, text)) return candidate;
+        await delay(80);
+      } while (Date.now() < deadline);
+      throw Error('无法确认消息是否送达，请核对对话。已停止自动重发。');
+    } catch (error) {
+      // Roll back only our own unsubmitted fill. Never replace a newer user draft.
+      if (inserted && !submitted && input.isConnected && read(input) === text) {
+        fill(input, expectedDraft);
+      }
+      throw error;
+    } finally {
+      transmitting = false;
+    }
+  }
+
+  function complete(node) {
+    const partial = '[data-streaming="true"],[data-is-streaming="true"],[aria-busy="true"],[data-status="streaming"]';
+    if (busy() || node.matches(partial) || node.querySelector(partial)) return false;
+    return node.matches('[data-streaming="false"],[data-is-streaming="false"],[aria-busy="false"],[data-status="completed"],[data-status="finished"],[data-status="done"]') ||
+      !!node.querySelector('[data-message-complete="true"],[data-testid="copy-turn-action-button"]');
+  }
+
+  function rawText(node) {
+    const content = body(node);
+    const blocks = content.querySelectorAll('pre code');
+    if (blocks.length === 1 && content.textContent.trim() === blocks[0].textContent.trim()) return blocks[0].textContent.trim();
+    return (content.querySelector('br,p,div') ? content.innerText : content.textContent).trim();
+  }
+
+  // Fail closed for unidentified roles, partial streams and replaced histories.
+  function watchReply(onReply, onError, userMessage) {
+    const deadline = Date.now() + 180000;
+    let candidate, lastText, since;
+    const timer = setInterval(check, 150);
+    function stop() { clearInterval(timer); }
+    function fail(message) {
+      stop();
+      onError(Error(message));
+    }
+    function check() {
+      if (Date.now() > deadline) return fail('无法确认 AI 回复已结束，请手动接管。');
+      const thread = timeline();
+      const anchor = thread.indexOf(userMessage);
+      if (anchor < 0) return fail('原问题已离开当前对话，请重新连接。');
+      const next = thread.slice(anchor + 1);
+      if (next.length > 1 || (next.length && author(next[0]) !== 'assistant')) {
+        return fail('对话出现额外消息，已暂停本地操作。');
+      }
+      const reply = next[0];
+      if (!reply || !complete(reply)) {
+        candidate = null;
+        return;
+      }
+      const text = rawText(reply);
+      if (!text) return;
+      if (candidate !== reply || lastText !== text) {
+        candidate = reply;
+        lastText = text;
+        since = Date.now();
+      } else if (Date.now() - since >= 450) {
+        stop();
+        onReply(text, reply);
+      }
+    }
+    check();
+    return stop;
+  }
+
+  function fold(element, label, group) {
+    if (!element?.isConnected || folded.has(element)) return group;
+    let details = group;
+    if (!details?.isConnected) {
+      details = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.style.cssText = 'cursor:pointer;font:13px/1.6 system-ui;color:inherit;padding:6px 12px;overflow-wrap:anywhere;';
+      details.style.cssText = 'margin:6px 0;border-radius:10px;background:rgba(112,140,150,.1);';
+      details.append(summary);
+      element.before(details);
+    }
+    details.firstElementChild.textContent = label;
+    // Keep the original message where the chat framework mounted it.
+    const display = element.style.display;
+    const sync = () => { element.style.display = details.open ? display : 'none'; };
+    details.addEventListener('toggle', sync);
+    folded.set(element, details);
+    sync();
+    return details;
+  }
+
+  globalThis.HarnessAdapter = { composer, read, session, onSend, send, watchReply, fold, intent, diagnostics };
+})();

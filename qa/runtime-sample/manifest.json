@@ -1,0 +1,1 @@
+{"manifest_version":3,"name":"Local QA Sample","version":"1.0","action":{"default_popup":"demo.html"},"background":{"service_worker":"sw.js"}}

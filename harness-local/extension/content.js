@@ -1,0 +1,310 @@
+(() => {
+  'use strict';
+  const adapter = globalThis.HarnessAdapter;
+  const base = new URL(chrome.runtime.getManifest().content_scripts[0].matches[0]);
+  const inScope = () => location.origin === base.origin &&
+    (location.pathname === base.pathname.slice(0,-1) || location.pathname.startsWith(base.pathname));
+  if (!inScope()) return;
+
+  let link = null, state = 'idle', notice = '', bypass = false;
+  let stopped = false;
+  const host = document.createElement('div');
+  const shadow = host.attachShadow({mode:'closed'});
+  const style = document.createElement('style');
+  style.textContent = [
+    ':host{all:initial;position:fixed!important;z-index:2147483646!important;font:13px/1.5 system-ui,sans-serif!important;color:#233b3a!important}',
+    'button{font:inherit;color:inherit;cursor:pointer;background:white;border:0;text-align:left;padding:7px 12px;border-radius:9px}',
+    'button:hover,button:focus-visible{background:#ecf7f4;color:#116453}',
+    '.chip,section{border:1px solid #d6e2e0;box-shadow:0 3px 14px #12302a14;background:#fff}',
+    '.chip{display:flex;align-items:center;gap:7px;max-width:min(70vw,360px);border-radius:22px;padding:5px 11px}',
+    '.chip span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.chip:before{content:"";width:7px;height:7px;background:#90a49f;border-radius:100%;flex:none}',
+    '.active:before{background:#169976} .warn:before{background:#bf791c}',
+    'section{position:absolute;right:0;bottom:40px;width:min(310px,80vw);max-height:45vh;overflow:auto;border-radius:14px;padding:9px}',
+    'section button{width:100%} p{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 12px;color:#546663}',
+    '.warn{color:#855717} [hidden]{display:none!important}'
+  ].join('');
+  const chip = document.createElement('button');
+  chip.type = 'button';
+  const label = document.createElement('span');
+  chip.append(label, document.createTextNode('⌄'));
+  const panel = document.createElement('section');
+  panel.hidden = true;
+  shadow.append(style, chip, panel);
+
+  function place() {
+    if (!document.body || stopped) return;
+    if (!host.isConnected) document.body.append(host);
+    const rect = adapter.composer()?.getBoundingClientRect();
+    const near = rect && rect.width && rect.top > 60 && rect.top < innerHeight;
+    const right = near ? Math.max(12, Math.min(innerWidth - 344, innerWidth - rect.right)) : 18;
+    const bottom = near ? innerHeight - rect.top + 8 : 22;
+    host.style.setProperty('right', right + 'px', 'important');
+    host.style.setProperty('bottom', bottom + 'px', 'important');
+    panel.style.bottom = near && rect.top < 320 ? 'auto' : '40px';
+    panel.style.top = near && rect.top < 320 ? '40px' : 'auto';
+  }
+  function action(title, fn) {
+    const b = document.createElement('button');
+    b.textContent = title;
+    b.addEventListener('click', event => {
+      if (!event.isTrusted) return;
+      panel.hidden = true;
+      fn();
+    });
+    panel.append(b);
+  }
+  function detail(text) {
+    const p = document.createElement('p');
+    p.textContent = text;
+    panel.append(p);
+  }
+  function paint() {
+    const name = link?.name;
+    const problem = notice || state === 'paused' || state === 'manual';
+    const status = {opening:'等待授权', busy:'处理中', approval:'请审批', paused:'已暂停', manual:'手动接管'};
+    chip.className = 'chip ' + (problem ? 'warn' : name ? 'active' : '');
+    label.textContent = notice || (name ? '本地 · ' + name : '连接本地') + (status[state] ? ' · ' + status[state] : '');
+    chip.title = label.textContent;
+    panel.replaceChildren();
+    if (notice) detail(notice);
+    if (name) detail('当前对话 · ' + name);
+    if (link?.logs?.length) detail(link.logs.slice(-5).join('\n'));
+    if (!link) {
+      action('连接本地文件或文件夹', () => open(adapter.read()));
+      if (bypass) action('仅用 Harness 发送', sendPlain);
+    } else {
+      action('查看工作区与操作记录', () => post({type:'focus'}));
+      if (name) {
+        action('更换文件或文件夹', () => {
+          pause();
+          post({type:'replace'});
+        });
+        if (state === 'paused' || state === 'manual') action('恢复本地模式', resume);
+        else action('暂停本地模式', pause);
+        if (state !== 'paused') action('手动接管', () => manual('已切换为手动复制模式。'));
+      }
+      action('断开连接', () => end('已断开，草稿已保留。'));
+    }
+    place();
+  }
+  chip.onclick = event => {
+    if (!event.isTrusted) return;
+    if (!link && !notice && !bypass) return open(adapter.read());
+    panel.hidden = !panel.hidden;
+    paint();
+  };
+  document.addEventListener('pointerdown', e => { if (e.target !== host) panel.hidden = true; }, true);
+
+  function post(message) {
+    if (!link?.port) return;
+    try { link.port.postMessage(message); }
+    catch { end('窗口已失联，请重新连接。'); }
+  }
+  function end(reason, allowPlain = false) {
+    const old = link;
+    link = null;
+    old?.unwatch?.();
+    clearTimeout(old?.timer);
+    old?.port?.disconnect();
+    state = 'idle';
+    notice = reason;
+    bypass = allowPlain;
+    panel.hidden = !allowPlain;
+    paint();
+  }
+  function valid(binding) {
+    if (!binding || link !== binding || !inScope() || stopped) return false;
+    const id = adapter.session();
+    if (binding.session) return id === binding.session && location.href === binding.href;
+    if (binding.firstSend && id) {
+      binding.session = id;
+      binding.href = location.href;
+      return true;
+    }
+    return !id && binding.href === location.href;
+  }
+  function check() {
+    if (link && !valid(link)) end('会话已变化，请重新连接。');
+    if (!inScope()) host.remove();
+    else place();
+  }
+  function pause() {
+    if (!link) return;
+    link.unwatch?.();
+    link.task = null;
+    link.firstSend = false;
+    state = 'paused';
+    notice = '';
+    post({type:'pause'});
+    paint();
+  }
+  function resume() {
+    if (!valid(link)) return check();
+    post({type:'resume'});
+    state = 'connected';
+    notice = '';
+    paint();
+  }
+  function manual(reason) {
+    if (!link) return;
+    link.unwatch?.();
+    state = 'manual';
+    notice = reason;
+    post({type:'manual', reason});
+    paint();
+  }
+  async function sendPlain() {
+    const text = adapter.read();
+    if (!text.trim()) return;
+    const href = location.href;
+    bypass = false;
+    notice = '';
+    paint();
+    try { await adapter.send(text, text, () => !link && href === location.href); }
+    catch (e) { notice = e.message; paint(); }
+  }
+  async function open(draft) {
+    if (link || !inScope()) return;
+    const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
+    const binding = {key, session:adapter.session(), href:location.href, draft};
+    link = binding;
+    state = 'opening';
+    notice = '';
+    bypass = false;
+    paint();
+    binding.timer = setTimeout(() => {
+      if (binding === link && !binding.port) end('未能连接授权窗口，请重试。', true);
+    }, 10000);
+    try {
+      const result = await chrome.runtime.sendMessage({type:'open',key});
+      if (binding === link && !result?.opened) end(result?.error || '授权窗口未打开。', true);
+    } catch { if (binding === link) end('扩展连接失败，请刷新页面。', true); }
+  }
+  async function deliver(binding, msg) {
+    if (!valid(binding) || state === 'paused' || state === 'manual') return;
+    const initial = msg.draft !== undefined;
+    binding.task = msg.task;
+    state = 'busy';
+    binding.firstSend = false;
+    paint();
+    const active = () => valid(binding) && binding.task === msg.task && state === 'busy';
+    try {
+      const draft = initial ? msg.draft : '';
+      if (draft !== adapter.read()) throw Error('输入框已有其他草稿，请手动接管。');
+      const user = await adapter.send(msg.text, draft, active, () => {
+        binding.firstSend = initial && !binding.session;
+      });
+      if (binding.firstSend) {
+        const deadline = Date.now() + 2200;
+        while (active() && !binding.session && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      }
+      if (!active()) return;
+      binding.firstSend = false;
+      if (!binding.session) throw Error('无法确定会话，请手动接管。');
+      if (initial) {
+        adapter.fold(user, draft);
+        binding.group = null;
+        binding.steps = 0;
+      } else {
+        binding.group = adapter.fold(user, '本地操作 ' + binding.steps + ' 项 · ' + msg.summary, binding.group);
+      }
+      binding.unwatch = adapter.watchReply((raw, element) => {
+        if (!active()) return;
+        binding.lastReply = element;
+        post({type:'reply', task:msg.task, raw});
+      }, e => { if (active()) manual(e.message); }, user);
+    } catch (e) {
+      if (active()) {
+        binding.firstSend = false;
+        manual(e.message);
+      }
+    }
+  }
+  chrome.runtime.onConnect.addListener(port => {
+    const binding = link;
+    const source = port.sender;
+    const extensionOrigin = chrome.runtime.getURL('').slice(0,-1);
+    const page = chrome.runtime.getURL('index.html');
+    // Older Chromium may report an opaque origin and omit url for tabs.connect.
+    // The random single-use key is confined to this document and its extension window.
+    const trustedSource = source?.id === chrome.runtime.id &&
+      (!source.origin || source.origin === 'null' || source.origin === extensionOrigin) &&
+      (!source.url || source.url.split('#')[0] === page);
+    if (!valid(binding) || port.name !== binding.key || binding.port ||
+        !trustedSource) {
+      port.disconnect();
+      return;
+    }
+    clearTimeout(binding.timer);
+    binding.port = port;
+    port.onDisconnect.addListener(() => {
+      if (link === binding) end(state === 'opening' ? '已取消授权，草稿已保留。' : '本地窗口已关闭。', state === 'opening');
+    });
+    port.onMessage.addListener(msg => {
+      if (!valid(binding)) return check();
+      switch (msg.type) {
+        case 'send': deliver(binding, msg); break;
+        case 'check':
+          post({type:'checked', seq:msg.seq, ok:binding.task === msg.task &&
+            (state === 'manual' || (!!binding.session && ['busy','approval'].includes(state)))});
+          break;
+        case 'fold':
+          if (binding.lastReply) {
+            binding.steps++;
+            binding.group = adapter.fold(binding.lastReply, '正在' + msg.summary, binding.group);
+          }
+          binding.lastReply = null;
+          break;
+        case 'status':
+          if (msg.state === 'paused' && state !== 'paused') return;
+          if (state === 'paused' && msg.state !== 'opening' && msg.state !== 'paused') return;
+          state = msg.state;
+          binding.name = msg.name;
+          binding.logs = msg.logs;
+          if (msg.task !== undefined) binding.task = msg.task;
+          notice = msg.notice || '';
+          paint();
+          break;
+        case 'cancel': end('已取消授权，草稿已保留。', true); break;
+        case 'disconnect': end('已断开本地工作区。'); break;
+      }
+    });
+    post({type:'init',draft:binding.draft, composerKnown:!!adapter.composer(),
+      diagnostics:adapter.diagnostics()});
+  });
+
+  adapter.onSend(text => {
+    if (stopped || !inScope() || !text.trim()) return false;
+    check();
+    const intent = adapter.intent(text);
+    if (intent === 'cloud') {
+      if (link?.name) pause();
+      else if (link) end('');
+      return false;
+    }
+    if (state === 'paused' || state === 'manual') return false;
+    if (!link) {
+      if (intent !== 'local') return false;
+      open(text);
+    } else if (state === 'connected') {
+      state = 'busy';
+      post({type:'start', draft:text});
+      paint();
+    } else {
+      notice = '请先完成当前任务或暂停本地模式。';
+      if (state === 'opening' || state === 'approval') post({type:'focus'});
+      paint();
+    }
+    return true;
+  });
+  addEventListener('pagehide', () => { stopped = true; end(''); });
+  addEventListener('pageshow', () => { stopped = false; check(); });
+  addEventListener('popstate', check);
+  addEventListener('hashchange', check);
+  addEventListener('resize', place);
+  setInterval(check, 600);
+  paint();
+})();

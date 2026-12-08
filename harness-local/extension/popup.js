@@ -1,0 +1,282 @@
+import {render} from './view.js';
+import {Workspace, validateSelection} from './workspace.js';
+import {requestWrite, fatal, ioError} from './files.js';
+import {Task} from './protocol.js';
+
+const params = new URLSearchParams(location.hash.slice(1));
+const port = chrome.tabs.connect(Number(params.get('tab')), {
+  name:params.get('key'), ...(params.has('doc') ? {documentId:params.get('doc')} : {frameId:0})
+});
+const labels = {
+  local_read:'读取', local_search:'搜索', local_list:'查看目录', local_edit:'修改',
+  local_create_file:'新建文件', local_create_directory:'新建文件夹'
+};
+let selected, root, task, pending, draft = '', screen, transfer = '', manual = false;
+let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true;
+let diagnostics = {};
+const checks = new Map();
+const currentWindow = chrome.windows.WINDOW_ID_CURRENT;
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message?.type !== 'locate-workspace' || sender.id !== chrome.runtime.id || sender.tab) return;
+  chrome.windows.getCurrent().then(
+    window => respond({type:'workspace', windowId:window.id}),
+    () => respond({type:'unavailable'})
+  );
+  return true;
+});
+
+function show(next, message = '', extra = {}) {
+  screen = next;
+  const handle = selected || root;
+  render({screen, message, logs, draft, name:handle?.name, kind:handle?.kind, transfer,
+    needsQuestion:!task, diagnostics, ...extra}, actions);
+}
+function send(msg) {
+  if (!closed) port.postMessage(msg);
+}
+function status(state, notice = '') {
+  send({type:'status', state, name:root?.name, task:task?.id || null, logs:logs.slice(-5), notice});
+}
+function focus(large = false) {
+  const width = Math.min(window.screen.availWidth || 490, large ? 760 : 490);
+  const height = Math.min(window.screen.availHeight || 540, large ? 680 : 540);
+  chrome.windows.update(currentWindow, {state:'normal', focused:true})
+    .then(() => chrome.windows.update(currentWindow, {width,height}))
+    .catch(() => {});
+}
+function minimize() {
+  chrome.windows.update(currentWindow, {state:'minimized'}).catch(() => {});
+}
+function invalidate() {
+  task = null;
+  transfer = '';
+  manual = false;
+  reviewing = false;
+  if (pending) pending.reject(fatal('审批已失效。'));
+  pending = null;
+  for (const finish of [...checks.values()]) finish(false);
+}
+function finish(type) {
+  send({type});
+  invalidate();
+  closed = true;
+  window.close();
+}
+
+function start(question, byHand = false) {
+  if (!root || task || !question.trim()) return;
+  task = new Task(question, root);
+  task.workspace = new Workspace(root);
+  transfer = task.prompt;
+  if (byHand) return takeover('请复制下方问题和工具说明，在当前 Harness 对话中发送。');
+  status('busy');
+  send({type:'send', task:task.id, text:transfer, draft:question});
+  show('connected', '正在等待 AI 回复。');
+}
+function checkBinding(active, options = {}) {
+  if (!active || task !== active || closed) throw fatal('本次任务已失效。');
+  if (options.local) return;
+  const key = ++seq;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => checks.get(key)?.(false), 5000);
+    checks.set(key, ok => {
+      clearTimeout(timer);
+      checks.delete(key);
+      if (ok && task === active) resolve();
+      else reject(fatal('无法核实当前会话，请重新连接。'));
+    });
+    send({type:'check', seq:key, task:active.id});
+  });
+}
+function ask(active, proposal) {
+  if (active !== task || pending) throw fatal('当前审批已失效。');
+  const signature = JSON.stringify([proposal.tool, proposal.path, proposal.after]);
+  if (active.denied.has(signature)) throw Error('用户已拒绝该修改。');
+  return new Promise((resolve, reject) => {
+    pending = {proposal, resolve, reject, active, signature};
+    status(manual ? 'manual' : 'approval', '待审批 · ' + proposal.path);
+    show('approval', '', {proposal});
+    focus(true);
+  });
+}
+async function decide(yes) {
+  const item = pending;
+  if (!item || item.active !== task || reviewing) return;
+  reviewing = true;
+  show('approval', '', {proposal:item.proposal, busy:true});
+  try {
+    // Request permission in the click handler while transient activation is available.
+    if (yes) await requestWrite(root);
+    if (pending !== item) return;
+    if (!yes) task.denied.add(item.signature);
+    item.resolve(yes);
+  } catch (e) {
+    item.reject(fatal(ioError(e).message));
+  } finally {
+    if (item === pending) {
+      pending = null;
+      reviewing = false;
+    }
+  }
+}
+function takeover(reason) {
+  manual = true;
+  status('manual', '手动接管');
+  if (!pending) show('manual', reason, {busy:task?.running});
+  focus(true);
+}
+
+async function receive(raw, fromManual = false) {
+  const active = task;
+  if (!active || active.running || manual !== fromManual) return;
+  active.running = true;
+  try {
+    const req = await active.parse(raw);
+    if (active !== task) return;
+    if (!req) {
+      if (fromManual) throw Error('请粘贴 AI 发出的完整本地工具请求。');
+      invalidate();
+      status('connected');
+      show('connected');
+      return;
+    }
+    const summary = labels[req.tool] + ' · ' + req.args.path;
+    if (!manual) send({type:'fold',summary});
+    let result, error;
+    try {
+      result = await active.workspace.run(req.tool, req.args, {
+        approve:proposal => ask(active, proposal),
+        guard:options => checkBinding(active, options)
+      });
+    } catch (e) {
+      if (e.fatal) throw e;
+      error = e.message;
+    }
+    if (active !== task) return;
+    const detail = error ? '失败 · ' + error : result.rejected ? '已拒绝' : '已完成';
+    logs = [...logs.slice(-79), summary + ' · ' + detail];
+    transfer = '';
+    transfer = active.result(req, result, error);
+    if (manual) {
+      status('manual');
+      show('manual', detail);
+    } else {
+      status('busy');
+      show('connected');
+      send({type:'send', task:active.id, text:transfer, summary:summary + ' · ' + detail});
+      if (req.tool.startsWith('local_create') || req.tool === 'local_edit') minimize();
+    }
+  } catch (e) {
+    if (active !== task) return;
+    if (e.fatal) {
+      invalidate();
+      root = null;
+      status('opening', e.message);
+      show('error', e.message);
+      focus();
+    } else {
+      active.running = false;
+      takeover(e.message);
+    }
+  } finally {
+    active.running = false;
+  }
+}
+
+function chooseAgain() {
+  invalidate();
+  selected = root = null;
+  logs = [];
+  status('opening');
+  show('pick');
+  focus();
+}
+const actions = {
+  async pick(kind) {
+    try {
+      if (!window.isSecureContext || typeof window[kind === 'directory' ? 'showDirectoryPicker' : 'showOpenFilePicker'] !== 'function') {
+        throw Error('当前浏览器没有提供所需的本地文件选择能力。');
+      }
+      const picked = kind === 'directory' ? await window.showDirectoryPicker({mode:'read'}) :
+        (await window.showOpenFilePicker({multiple:false}))[0];
+      validateSelection(picked);
+      selected = picked;
+      show('confirm');
+    } catch (e) {
+      if (e.name !== 'AbortError') show('pick', ioError(e).message);
+    }
+  },
+  confirm() {
+    if (!selected) return;
+    root = selected;
+    selected = null;
+    const question = draft;
+    draft = '';
+    if (question.trim()) start(question);
+    else if (!composerKnown) return takeover('未能识别 Harness 输入框，请在这里填写本地需求。');
+    else {
+      status('connected');
+      show('connected');
+    }
+    minimize();
+  },
+  chooseAgain,
+  cancel:() => finish('cancel'),
+  disconnect:() => finish('disconnect'),
+  approve:() => decide(true),
+  reject:() => decide(false),
+  showManual:() => takeover(task ? '请先检查上一次发送是否成功，避免重复发送。' : ''),
+  manual:raw => task ? receive(raw, true) : start(raw, true),
+  async returnHarness() {
+    try {
+      const tab = await chrome.tabs.update(Number(params.get('tab')), {active:true});
+      await chrome.windows.update(tab.windowId, {focused:true});
+      window.close();
+    } catch {
+      show('disconnected', '原页面已经关闭，请关闭此窗口并重新打开 Harness。');
+    }
+  },
+  back() {
+    if (!root) return chooseAgain();
+    invalidate();
+    status('connected');
+    show('connected');
+    minimize();
+  }
+};
+
+port.onDisconnect.addListener(() => {
+  // Read lastError before leaving this callback to avoid an unchecked runtime error.
+  const failed = !!chrome.runtime.lastError;
+  if (closed) return;
+  closed = true;
+  invalidate();
+  root = selected = null;
+  logs = [];
+  show('disconnected', failed
+    ? '无法建立与 Harness 的连接。请回到原页面刷新，再点“连接本地”重试。'
+    : '与 Harness 的连接已断开，授权及待审批操作已失效。请回到原页面重新连接。');
+  focus();
+});
+port.onMessage.addListener(msg => {
+  switch (msg.type) {
+    case 'init':
+      draft = msg.draft;
+      composerKnown = msg.composerKnown;
+      diagnostics = msg.diagnostics || {};
+      show('pick', composerKnown ? '' : '未识别到输入框，连接后可手动复制问题和结果。');
+      break;
+    case 'focus': focus(['approval','manual'].includes(screen)); break;
+    case 'replace': chooseAgain(); break;
+    case 'start': start(msg.draft); break;
+    case 'reply': if (task?.id === msg.task) receive(msg.raw); break;
+    case 'checked': checks.get(msg.seq)?.(msg.ok); break;
+    case 'manual': takeover(msg.reason); break;
+    case 'pause':
+      invalidate();
+      status('paused');
+      show('connected', '已暂停。请在 Harness 输入框旁恢复本地模式。');
+      break;
+    case 'resume': actions.back(); break;
+  }
+});

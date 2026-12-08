@@ -1,0 +1,243 @@
+import {
+  allowed, allowedDir, checkLocation, checkNewTarget, createChecked, encodeText, fatal,
+  ioError, readFile, resolveEntry, unchanged, validatePath, writeChecked
+} from './files.js';
+
+const pageSize = 100;
+const readLimit = 16 * 1024;
+const searchLimit = 10 * 1024 * 1024;
+const encoder = new TextEncoder();
+
+export function validateSelection(handle) {
+  if (handle?.kind === 'file' && allowed(handle.name)) return;
+  if (handle?.kind === 'directory' && allowedDir(handle.name) && typeof handle.resolve === 'function') return;
+  throw Error('请重新选择项目目录或允许的文本文件。隐藏项、密钥和依赖目录不可选。');
+}
+
+function sliceText(text, startLine = 1, endLine) {
+  const lines = text.split('\n');
+  if (endLine === undefined) endLine = lines.length;
+  if (!Number.isSafeInteger(startLine) || startLine < 1 || startLine > lines.length ||
+      !Number.isSafeInteger(endLine) || endLine < startLine) {
+    throw Error('行号从 1 开始，请检查读取范围。');
+  }
+  endLine = Math.min(endLine, lines.length);
+  const full = lines.slice(startLine - 1, endLine).join('\n');
+  const buffer = new Uint8Array(readLimit);
+  const {read} = encoder.encodeInto(full, buffer);
+  const truncated = read < full.length;
+  let chunk = full.slice(0, read);
+  const boundary = chunk.lastIndexOf('\n');
+  if (truncated && boundary > 0) chunk = chunk.slice(0, boundary);
+  const last = startLine + chunk.split('\n').length - 1;
+  return {
+    text: chunk, startLine, endLine: last, totalLines: lines.length, truncated,
+    ...(truncated && boundary < 0 ? {partialLine: true} : {})
+  };
+}
+
+function replaceEdits(snapshot, edits) {
+  if (!Array.isArray(edits) || !edits.length || edits.length > 64) {
+    throw Error('请提供 1 至 64 处精确替换。');
+  }
+  const changes = edits.map(edit => {
+    if (typeof edit?.old !== 'string' || !edit.old || typeof edit.new !== 'string' ||
+        /[\r\0]/.test(edit.old + edit.new)) {
+      throw Error('修改必须提供非空原文和替换文本，使用 LF 换行。');
+    }
+    const at = snapshot.text.indexOf(edit.old);
+    if (at === -1 || snapshot.text.indexOf(edit.old, at + 1) !== -1) {
+      throw Error('原文不存在或出现多次，请重新读取并提供唯一的上下文。');
+    }
+    return {at, end: at + edit.old.length, replacement: edit.new};
+  });
+  let start = 0;
+  let text = '';
+  for (const change of changes.sort((a, b) => a.at - b.at)) {
+    if (change.at < start) throw Error('修改范围重叠，请合并后重试。');
+    text += snapshot.text.slice(start, change.at) + change.replacement;
+    start = change.end;
+  }
+  text += snapshot.text.slice(start);
+  if (!text.trim() || text === snapshot.text) throw Error('不能清空文件或提交无变化的内容。');
+  encodeText(text, snapshot);
+  return text;
+}
+
+// 目录枚举和搜索复用相同过滤策略。禁止继续使用已失效的权限或越界句柄。
+async function readCandidate(handle, reserveBytes) {
+  try {
+    return await readFile(handle, reserveBytes);
+  } catch (e) {
+    if (e.fatal) throw e;
+    return null;
+  }
+}
+
+async function* children(root, directory, path, guard) {
+  let count = 0;
+  for await (const handle of directory.values()) {
+    await guard({local: ++count % 32 !== 0});
+    const child = path === '.' ? handle.name : path + '/' + handle.name;
+    try {
+      validatePath(child, handle.kind);
+    } catch {
+      continue;
+    }
+    await checkLocation(root, child, handle);
+    yield {path: child, handle};
+  }
+}
+
+async function list(root, path, offset, guard) {
+  if (root.kind !== 'directory') throw Error('单文件授权无法列出目录。');
+  if (!Number.isSafeInteger(offset) || offset < 0) throw Error('分页偏移量必须是非负整数。');
+  const dir = await resolveEntry(root, path, 'directory');
+  const entries = [];
+  let cursor = 0;
+  for await (const entry of children(root, dir, path, guard)) {
+    if (cursor++ < offset) continue;
+    if (entries.length === pageSize) return {entries, nextOffset: cursor - 1};
+    const {handle} = entry;
+    if (handle.kind === 'file' && !await readCandidate(handle)) continue;
+    entries.push({path: entry.path, kind: handle.kind});
+  }
+  return {entries, nextOffset: null};
+}
+
+async function search(root, path, query, guard) {
+  if (typeof query !== 'string' || !query.trim() || query.length > 512 || /[\r\n\0]/.test(query)) {
+    throw Error('请输入 1 至 512 个字符的单行搜索词。');
+  }
+  if (root.kind === 'file' && path === '.') path = root.name;
+  const target = await resolveEntry(root, path);
+  const matches = [];
+  let scanned = 0;
+  let bytes = 0;
+  let truncated = false;
+
+  const reserve = size => {
+    if (bytes + size > searchLimit) {
+      truncated = true;
+      throw Error('已达到搜索字节上限。');
+    }
+    bytes += size;
+  };
+  async function visit(handle, current) {
+    if (handle.kind === 'directory') {
+      for await (const entry of children(root, handle, current, guard)) {
+        await visit(entry.handle, entry.path);
+        if (truncated) return;
+      }
+      return;
+    }
+    if (scanned >= 500) {
+      truncated = true;
+      return;
+    }
+    scanned++;
+    const snapshot = await readCandidate(handle, reserve);
+    if (!snapshot) return;
+    if (handle.name.includes(query)) matches.push({path: current, kind: 'name'});
+    if (matches.length >= 30) {
+      truncated = true;
+      return;
+    }
+    const lines = snapshot.text.split('\n');
+    for (const [i, line] of lines.entries()) {
+      const at = line.indexOf(query);
+      if (at < 0) continue;
+      matches.push({path: current, line: i + 1, text: line.slice(Math.max(0, at - 60), at + 120)});
+      if (matches.length >= 30) {
+        truncated = true;
+        return;
+      }
+    }
+  }
+  await visit(target, path);
+  return {matches, scanned, bytes, truncated};
+}
+
+export class Workspace {
+  #root;
+  #reads = new Map();
+  #running = false;
+
+  constructor(handle) {
+    validateSelection(handle);
+    this.#root = handle;
+  }
+
+  async run(tool, args, {approve, guard}) {
+    if (this.#running) throw Error('上一项操作尚未完成。');
+    this.#running = true;
+    try {
+      await guard();
+      if (await this.#root.queryPermission({mode: 'read'}) !== 'granted') {
+        throw fatal('读取权限已失效，请重新连接。');
+      }
+      const result = await this.#dispatch(tool, args, approve, guard);
+      await guard();
+      return result;
+    } catch (e) {
+      throw ioError(e);
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  async #dispatch(tool, args, approve, guard) {
+    const root = this.#root;
+    const {path} = args;
+    switch (tool) {
+      case 'local_list':
+        return list(root, path, args.offset ?? 0, guard);
+      case 'local_search':
+        return search(root, path, args.query, guard);
+      case 'local_read': {
+        const handle = await resolveEntry(root, path, 'file');
+        await guard();
+        const snapshot = await readFile(handle);
+        const result = sliceText(snapshot.text, args.startLine, args.endLine);
+        const version = crypto.randomUUID();
+        this.#reads.set(path, {snapshot, handle, version});
+        return {path, version, ...result};
+      }
+      case 'local_edit': {
+        const base = this.#reads.get(path);
+        if (!base || args.version !== base.version) throw Error('请先读取当前文件并引用最新版本。');
+        const {snapshot, handle} = base;
+        const verify = async () => {
+          await guard();
+          const current = await resolveEntry(root, path, 'file');
+          if (!await current.isSameEntry(handle)) throw Error('文件身份已变化，请重新读取。');
+        };
+        await verify();
+        unchanged(await readFile(handle), snapshot);
+        const after = replaceEdits(snapshot, args.edits);
+        await guard();
+        const accepted = await approve({tool, path, before: snapshot.text, after});
+        if (!accepted) return {rejected: true};
+        this.#reads.delete(path);
+        await verify();
+        const saved = await writeChecked(handle, snapshot, after, verify);
+        return {path, written: true, bytes: saved.bytes};
+      }
+      case 'local_create_file':
+      case 'local_create_directory': {
+        const kind = tool === 'local_create_file' ? 'file' : 'directory';
+        const after = kind === 'file' ? args.text : '';
+        if (kind === 'file') encodeText(after);
+        const {parent} = await checkNewTarget(root, path, kind);
+        await guard();
+        const accepted = await approve({tool, path, before: '', after});
+        if (!accepted) return {rejected: true};
+        await guard();
+        await createChecked(root, path, after, kind, guard, parent);
+        return {path, created: true, kind};
+      }
+      default:
+        throw Error('不支持该工具。');
+    }
+  }
+}
