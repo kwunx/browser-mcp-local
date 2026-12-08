@@ -3,6 +3,42 @@ const path = require('node:path');
 const { test } = require('node:test');
 const { launch } = require('./launch.cjs');
 
+test('Harness 单视图会话绑定不依赖标签栏，标题变化保留绑定、歧义或切换重新识别', async t => {
+  const {context, close} = await launch(path.join(__dirname, 'runtime-sample'));
+  t.after(close);
+  const page = await context.newPage();
+  await page.setContent(`
+    <header data-window-drag>
+      <div data-conversation-header-leading></div>
+      <nav aria-label="会话层级"><span><span>测试项目</span></span></nav>
+    </header>
+  `);
+  await page.addScriptTag({path: path.resolve(__dirname, '../harness-local/extension/adapter.js')});
+  const original = await page.evaluate(() => HarnessAdapter.session());
+  assert.ok(original, 'single-view conversation must bind without a tab bar');
+  await page.locator('nav span span').evaluate(el => { el.textContent = '自动生成的新标题'; });
+  assert.equal(await page.evaluate(() => HarnessAdapter.session()), original);
+  await page.locator('header').evaluate(el => {
+    const tabs = document.createElement('div');
+    tabs.dataset.conversationTabs = '';
+    el.append(tabs);
+  });
+  assert.equal(await page.evaluate(() => HarnessAdapter.session()), original);
+  await page.locator('[data-conversation-tabs]').evaluate(el => el.remove());
+  assert.equal(await page.evaluate(() => HarnessAdapter.session()), original);
+  await page.locator('header').evaluate(el => el.after(el.cloneNode(true)));
+  assert.equal(await page.evaluate(() => HarnessAdapter.session()), null, 'ambiguous headers must not bind');
+  await page.locator('header').last().evaluate(el => el.remove());
+  assert.equal(await page.evaluate(() => HarnessAdapter.session()), original);
+  // Upstream replaces the keyed segment on a session switch, even for equal titles.
+  await page.locator('nav > span').evaluate(el => el.replaceWith(el.cloneNode(true)));
+  const switched = await page.evaluate(() => HarnessAdapter.session());
+  assert.ok(switched);
+  assert.notEqual(switched, original);
+  await page.locator('nav').evaluate(el => el.remove());
+  assert.equal(await page.evaluate(() => HarnessAdapter.session()), null, 'missing breadcrumb must not bind');
+});
+
 // No real host is needed. The test fixture runs in an isolated about:blank tab.
 test('Harness 对话框、授权触发和回复识别', async t => {
   const {context, close} = await launch(path.join(__dirname, 'runtime-sample'));

@@ -131,9 +131,9 @@
     if (ids.size) return ids.size === 1 && !/^(new|create|undefined|null|default)$/i.test(id) ? id : null;
     // Upstream keys each breadcrumb segment by session ID. Its DOM identity
     // survives title changes and is replaced when the selected session changes.
+    // The tab bar is optional: upstream only renders it for multiple views.
     const headers = [...document.querySelectorAll('header[data-window-drag]')].filter(header =>
-      visible(header) && header.querySelector('[data-conversation-header-leading]') &&
-      header.querySelector('[data-conversation-tabs]'));
+      visible(header) && header.querySelector('[data-conversation-header-leading]'));
     if (headers.length !== 1) return null;
     const crumbs = [...headers[0].querySelectorAll('nav[aria-label]')].filter(visible);
     const anchor = crumbs.length === 1 ? crumbs[0].lastElementChild : null;

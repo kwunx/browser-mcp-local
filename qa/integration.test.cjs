@@ -335,9 +335,11 @@ test('预连接目录后自动发送失败，手动发送协议仍可粘贴 JSON
   assert.equal(JSON.parse(await popup.locator('#transfer').inputValue()).result.text,'hello world\n');
   assert.equal(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length,1);
 });
-test('Harness 上游结构自动闭环，无角色或会话属性、无手动回填', async t => {
+for (const withTabs of [true, false]) {
+test(`Harness 上游结构自动闭环（${withTabs ? '多视图标签栏' : '单视图无标签栏'}），无手动回填`, async t => {
   const native = fs.readFileSync(path.join(__dirname,'harness-fixture.html'),'utf8');
   const {context,page,input,open,grant,waitSent,reply,button,read,sent} = await setup(t,native);
+  if (!withTabs) await page.locator('[data-conversation-tabs]').evaluate(el => el.remove());
   const popup = await open('看看我的本地文件夹有什么文件？',true);
   await grant(popup,'directory');
   const req = requests(await waitSent(1));
@@ -378,8 +380,10 @@ test('Harness 上游结构自动闭环，无角色或会话属性、无手动回
   await page.locator('nav > span').evaluate(el => el.replaceWith(el.cloneNode(true)));
   await button(popup,'return-harness').waitFor();
   assert.equal(await button(popup,'approve').count(),0);
+  assert.equal(await read(popup),'hello automatic\n', 'session switch must not write pending edits');
   assert.equal(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length,1);
 });
+}
 test('ChatGPT 官方域名新对话自动授权、工具循环、审批及切换会话', async t => {
   const html=fs.readFileSync(path.join(__dirname,'chatgpt-fixture.html'),'utf8');
   const {context,page,input,open,grant,waitSent,reply,button,read,sent}=await setup(t,html,'https://chatgpt.com/');
