@@ -1,9 +1,7 @@
 (() => {
   'use strict';
   const adapter = globalThis.HarnessAdapter;
-  const base = new URL(chrome.runtime.getManifest().content_scripts[0].matches[0]);
-  const inScope = () => location.origin === base.origin &&
-    (location.pathname === base.pathname.slice(0,-1) || location.pathname.startsWith(base.pathname));
+  const inScope = () => WorkspaceSite.allowed(location.href);
   if (!inScope()) return;
 
   let link = null, state = 'idle', notice = '', bypass = false;
@@ -72,7 +70,7 @@
     if (link?.logs?.length) detail(link.logs.slice(-5).join('\n'));
     if (!link) {
       action('连接本地文件或文件夹', () => open(adapter.read()));
-      if (bypass) action('仅用 Harness 发送', sendPlain);
+      if (bypass) action('仅用 ' + WorkspaceSite.label(location.href) + ' 发送', sendPlain);
     } else {
       action(state === 'manual' ? '打开手动接管' : '查看工作区与操作记录', () => post({type:'focus'}));
       if (name) {
@@ -276,7 +274,7 @@
       }
     });
     post({type:'init',draft:binding.draft, composerKnown:!!adapter.composer(),
-      diagnostics:adapter.diagnostics()});
+      diagnostics:adapter.diagnostics(),site:WorkspaceSite.label(location.href)});
   });
 
   adapter.onSend(text => {

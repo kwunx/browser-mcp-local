@@ -32,6 +32,7 @@ test('连接握手兼容缺失 URL，同时拒绝错误来源、凭据和重复�
         return output;
       };
     }, {origin,url});
+    await page.addScriptTag({path:path.resolve(__dirname,'../harness-local/extension/sites.js')});
     await page.addScriptTag({path:path.resolve(__dirname,'../harness-local/extension/adapter.js')});
     await page.addScriptTag({path:path.resolve(__dirname,'../harness-local/extension/content.js')});
     await page.locator('textarea').fill('读取本地我的电脑的桌面文件“新建文件.txt”');

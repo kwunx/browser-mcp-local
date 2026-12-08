@@ -1,0 +1,71 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ChatGPT DOM fixture</title>
+<style>body{font:14px system-ui;margin:20px}main{white-space:pre-wrap;padding-bottom:150px}
+form{position:fixed;bottom:20px;width:650px;border:1px solid #ddd;padding:12px}
+#prompt-textarea{min-height:60px;white-space:pre-wrap}button{padding:7px}</style>
+<main></main>
+<form data-type="unified-composer">
+<div id="prompt-textarea" contenteditable="true" class="ProseMirror" role="textbox"><p><br></p></div>
+<button type="submit" data-testid="send-button" aria-label="Send prompt">↑</button>
+</form>
+<script>
+window.sent=[];
+let index=0;
+window.add=(role,text,streaming=false)=>{
+  const article=document.createElement('article');
+  article.dataset.testid='conversation-turn-'+index++;
+  if(streaming)article.setAttribute('aria-busy','true');
+  const message=document.createElement('div');
+  message.dataset.messageAuthorRole=role;
+  if(role==='assistant'){
+    const markdown=document.createElement('div');
+    markdown.className='markdown prose';
+    const pre=document.createElement('pre');
+    const header=document.createElement('div');
+    header.textContent='json';
+    const copy=document.createElement('button');
+    copy.textContent='Copy code';
+    header.append(copy);
+    const code=document.createElement('code');
+    code.textContent=text;
+    pre.append(header,code);
+    markdown.append(pre);
+    message.append(markdown);
+    const actions=document.createElement('div');
+    const copyTurn=document.createElement('button');
+    copyTurn.dataset.testid='copy-turn-action-button';
+    copyTurn.textContent='Copy';
+    actions.append(copyTurn);
+    article.append(message,actions);
+  }else{
+    const bubble=document.createElement('div');
+    bubble.className='whitespace-pre-wrap';
+    bubble.textContent=text;
+    message.append(bubble);
+    article.append(message);
+  }
+  document.querySelector('main').append(article);
+  if(streaming){
+    const stop=document.createElement('button');
+    stop.dataset.testid='stop-button';
+    stop.textContent='Stop generating';
+    document.querySelector('form').append(stop);
+  }
+  return article;
+};
+window.finishReply=()=>{
+  document.querySelector('main').lastElementChild.setAttribute('aria-busy','false');
+  document.querySelector('[data-testid="stop-button"]')?.remove();
+};
+document.querySelector('form').onsubmit=event=>{
+  event.preventDefault();
+  const input=document.querySelector('#prompt-textarea');
+  const text=input.innerText;
+  if(!text.trim())return;
+  if(location.pathname==='/')history.pushState({},'','/c/chatgpt-test-one');
+  sent.push(text);
+  add('user',text);
+  input.innerHTML='<p><br></p>';
+};
+</script>

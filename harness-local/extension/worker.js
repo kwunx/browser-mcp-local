@@ -1,4 +1,4 @@
-const base = new URL(chrome.runtime.getManifest().content_scripts[0].matches[0]);
+importScripts('sites.js');
 const entry = chrome.runtime.getURL('index.html');
 
 // Only the initiating document can claim the direct channel. No handles or tasks live here.
@@ -10,9 +10,7 @@ chrome.windows.onRemoved.addListener(id => {
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (msg?.type !== 'open' || !sender.tab || sender.frameId !== 0 ||
       sender.id !== chrome.runtime.id || !/^[a-f0-9]{32}$/.test(msg.key)) return;
-  const url = new URL(sender.url);
-  if (url.origin !== base.origin ||
-      !(url.pathname === base.pathname.slice(0,-1) || url.pathname.startsWith(base.pathname))) return;
+  if (!WorkspaceSite.allowed(sender.url)) return;
   if (opening) {
     respond({error:'已有授权窗口正在打开。'});
     return;

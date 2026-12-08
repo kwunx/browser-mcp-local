@@ -13,7 +13,7 @@ const labels = {
 };
 let selected, root, task, pending, draft = '', screen, transfer = '', manual = false;
 let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
-let diagnostics = {};
+let diagnostics = {}, site = 'AI 网页';
 const checks = new Map();
 const currentWindow = chrome.windows.WINDOW_ID_CURRENT;
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
@@ -29,7 +29,7 @@ function show(next, message = '', extra = {}) {
   screen = next;
   const handle = selected || root;
   render({screen, message, logs, draft, name:handle?.name, kind:handle?.kind, transfer,
-    needsQuestion:!task, diagnostics, paused, ...extra}, actions);
+    needsQuestion:!task, diagnostics, paused, site, ...extra}, actions);
 }
 function send(msg) {
   if (!closed) port.postMessage(msg);
@@ -69,7 +69,7 @@ function start(question, byHand = false) {
   task = new Task(question, root);
   task.workspace = new Workspace(root);
   transfer = task.prompt;
-  if (byHand) return takeover('请复制下方问题和工具说明，在当前 Harness 对话中发送。', '');
+  if (byHand) return takeover('请复制下方问题和工具说明，在当前 ' + site + ' 对话中发送。', '');
   status('busy');
   send({type:'send', task:task.id, text:transfer, draft:question});
   show('connected', '正在等待 AI 回复。');
@@ -215,7 +215,7 @@ const actions = {
     const question = draft;
     draft = '';
     if (question.trim()) start(question);
-    else if (!composerKnown) return takeover('未能识别 Harness 输入框，请在这里填写本地需求。');
+    else if (!composerKnown) return takeover('未能识别 ' + site + ' 输入框，请在这里填写本地需求。');
     else {
       status('connected');
       show('connected');
@@ -236,7 +236,7 @@ const actions = {
       await chrome.windows.update(tab.windowId, {focused:true});
       window.close();
     } catch {
-      show('disconnected', '原页面已经关闭，请关闭此窗口并重新打开 Harness。');
+      show('disconnected', '原页面已经关闭，请关闭此窗口并重新打开 AI 网页。');
     }
   },
   back() {
@@ -254,13 +254,14 @@ port.onDisconnect.addListener(() => {
   root = selected = null;
   logs = [];
   show('disconnected', failed
-    ? '无法建立与 Harness 的连接。请回到原页面刷新，再点“连接本地”重试。'
-    : '与 Harness 的连接已断开，授权及待审批操作已失效。请回到原页面重新连接。');
+    ? '无法建立与 ' + site + ' 的连接。请回到原页面刷新，再点“连接本地”重试。'
+    : '与 ' + site + ' 的连接已断开，授权及待审批操作已失效。请回到原页面重新连接。');
   focus();
 });
 port.onMessage.addListener(msg => {
   switch (msg.type) {
     case 'init':
+      site = msg.site || 'AI 网页';
       draft = msg.draft;
       composerKnown = msg.composerKnown;
       diagnostics = msg.diagnostics || {};

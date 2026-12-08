@@ -57,9 +57,9 @@ function pathLabel(kind, name) {
   return path;
 }
 
-function privacy() {
+function privacy(site) {
   const note = el('div', undefined, 'note');
-  note.append(icon('shield'), el('span', '文件内容将按需发送至单位云端 AI。默认过滤常见密钥，请只选择可分享的内容。'));
+  note.append(icon('shield'), el('span', '文件内容将按需发送至 ' + site + ' 的当前会话。默认过滤常见密钥，请只选择可分享的内容。'));
   return note;
 }
 
@@ -229,11 +229,11 @@ function review(proposal) {
   return section;
 }
 
-function manualControls(transfer, actions, footer, needsQuestion, requestDraft) {
+function manualControls(transfer, actions, footer, needsQuestion, requestDraft, site) {
   const controls = el('div', undefined, 'field');
   if (transfer) {
     const row = el('div', undefined, 'row');
-    const label = el('label', '复制到当前 Harness 对话');
+    const label = el('label', '复制到当前 ' + site + ' 对话');
     label.htmlFor = 'transfer';
     const result = el('textarea');
     result.id = 'transfer';
@@ -264,12 +264,12 @@ function manualControls(transfer, actions, footer, needsQuestion, requestDraft) 
   input.addEventListener('input', () => { run.disabled = !input.value.trim(); });
   controls.append(label, input);
   if (!needsQuestion) footer.append(button('resume', '结束手动任务', actions.resume, 'link first'));
-  footer.append(button('back', '回到 Harness', actions.back), run);
+  footer.append(button('back', '回到 ' + site, actions.back), run);
   return controls;
 }
 
 export function render(state, actions) {
-  const { screen, name, kind, message, proposal, draft, busy, logs, transfer } = state;
+  const { screen, name, kind, message, proposal, draft, busy, logs, transfer, site = 'AI 网页' } = state;
   const main = document.getElementById('workspace');
   const footer = el('footer');
   const content = document.createDocumentFragment();
@@ -280,16 +280,16 @@ export function render(state, actions) {
   switch (screen) {
     case 'pick':
       content.append(heading('访问本地文件', '请选择 AI 在当前对话中可以访问的范围。'),
-        pickOptions(actions), privacy());
+        pickOptions(actions), privacy(site));
       footer.append(cancel);
       break;
     case 'confirm':
       content.append(heading('确认本地访问', '授权仅在当前对话中有效。'), pathLabel(kind, name),
-        scopeFacts(kind), privacy());
+        scopeFacts(kind), privacy(site));
       footer.append(choose, cancel, button('confirm', draft ? '确认并发送' : '确认连接', actions.confirm, 'primary'));
       break;
     case 'connected':
-      content.append(heading(state.paused ? '本地模式已暂停' : '已连接本地工作区', '回到 Harness 继续对话。关闭此窗口会断开连接。'),
+      content.append(heading(state.paused ? '本地模式已暂停' : '已连接本地工作区', '回到 ' + site + ' 继续对话。关闭此窗口会断开连接。'),
         pathLabel(kind, name));
       if (logs?.length) {
         const entries = el('ol', undefined, 'logs');
@@ -308,8 +308,8 @@ export function render(state, actions) {
     }
     case 'manual':
       content.append(heading('手动接管', '回到对话或切换窗口会保留当前任务和粘贴内容。'));
-      if (!state.needsQuestion) content.append(el('p', '如果 Harness 已返回 JSON，直接粘贴到下方，点击“处理请求”。尚未发送时，先把上方消息发到当前对话。执行后，将新生成的结果复制回同一对话，继续等待 AI 回复。'));
-      content.append(manualControls(transfer, actions, footer, state.needsQuestion, state.requestDraft));
+      if (!state.needsQuestion) content.append(el('p', '如果 ' + site + ' 已返回 JSON，直接粘贴到下方，点击“处理请求”。尚未发送时，先把上方消息发到当前对话。执行后，将新生成的结果复制回同一对话，继续等待 AI 回复。'));
+      content.append(manualControls(transfer, actions, footer, state.needsQuestion, state.requestDraft, site));
       break;
     case 'error':
       content.append(heading('本地操作已暂停'));
@@ -318,8 +318,8 @@ export function render(state, actions) {
       footer.append(button('back', '返回', actions.back, 'primary'));
       break;
     case 'disconnected':
-      content.append(heading('连接已断开', '请回到 Harness 原页面重新连接。'));
-      footer.append(button('return-harness', '返回 Harness', actions.returnHarness, 'primary'));
+      content.append(heading('连接已断开', '请回到 ' + site + ' 原页面重新连接。'));
+      footer.append(button('return-harness', '返回 ' + site, actions.returnHarness, 'primary'));
       break;
     default:
       throw new Error('未知的工作区界面。');

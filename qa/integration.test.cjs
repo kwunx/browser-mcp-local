@@ -29,11 +29,11 @@ const fixture = `<!doctype html><meta charset="utf-8">
   };
 </script>`;
 
-async function setup(t, html = fixture) {
+async function setup(t, html = fixture, pageUrl = url) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-fixture-'));
   fs.cpSync(path.resolve(__dirname, '../harness-local/extension'), dir, {recursive:true});
   const manifest = require(path.join(dir, 'manifest.json'));
-  manifest.content_scripts[0].matches = [url, url + '*'];
+  manifest.content_scripts[0].matches = [url, url + '*', ...manifest.content_scripts[0].matches.filter(pattern => pattern.startsWith('https://'))];
   fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
   const {context, id, close} = await launch(dir);
   t.after(close);
@@ -41,16 +41,16 @@ async function setup(t, html = fixture) {
   const errors = [];
   context.on('weberror', event => errors.push(event.error().message));
   t.after(() => assert.deepEqual(errors, []));
-  await context.route(url, route => route.fulfill({body:html,contentType:'text/html'}));
+  await context.route(pageUrl, route => route.fulfill({body:html,contentType:'text/html'}));
   const page = await context.newPage();
-  await page.goto(url);
-  const input = page.locator('textarea,[data-composer-input][contenteditable]');
+  await page.goto(pageUrl);
+  const input = page.locator('textarea,[data-composer-input][contenteditable],#prompt-textarea[contenteditable]');
   const sent = () => page.evaluate(() => window.sent);
   const button = (popup, action) => popup.locator('[data-action="' + action + '"]');
   async function open(text, click = false) {
     await input.fill(text);
     const popupPromise = context.waitForEvent('page');
-    if (click) await page.locator('[data-send],button[aria-label="发送"]').click();
+    if (click) await page.locator('[data-send],button[aria-label="发送"],button[data-testid="send-button"]').click();
     else await input.press('Enter');
     const popup = await popupPromise;
     await popup.waitForURL('chrome-extension://' + id + '/index.html**');
@@ -379,4 +379,38 @@ test('Harness 上游结构自动闭环，无角色或会话属性、无手动回
   await button(popup,'return-harness').waitFor();
   assert.equal(await button(popup,'approve').count(),0);
   assert.equal(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length,1);
+});
+test('ChatGPT 官方域名新对话自动授权、工具循环、审批及切换会话', async t => {
+  const html=fs.readFileSync(path.join(__dirname,'chatgpt-fixture.html'),'utf8');
+  const {context,page,input,open,grant,waitSent,reply,button,read,sent}=await setup(t,html,'https://chatgpt.com/');
+  const popup=await open('读取我本地文件夹的文件',true);
+  assert.ok((await popup.locator('.note').innerText()).includes('ChatGPT'));
+  await grant(popup,'directory');
+  const req=requests(await waitSent(1));
+  assert.ok(page.url().includes('/c/chatgpt-test-one'));
+  await reply(req('local_list',{path:'.'}),true);
+  await page.waitForTimeout(650);
+  assert.equal((await sent()).length,1);
+  await page.evaluate(()=>finishReply());
+  assert.equal(JSON.parse(await waitSent(2)).result.entries[0].path,'welcome.js');
+  await reply(req('local_read',{path:'welcome.js'}));
+  const file=JSON.parse(await waitSent(3)).result;
+  await reply(req('local_edit',{path:'welcome.js',version:file.version,edits:[{old:'world',new:'ChatGPT'}]}));
+  await button(popup,'approve').click();
+  assert.equal(JSON.parse(await waitSent(4)).result.written,true);
+  assert.equal(await read(popup),'hello ChatGPT\n');
+  await reply('已完成。');
+  await page.waitForTimeout(1000);
+  assert.equal(await popup.locator('#request').count(),0);
+  await input.fill('继续读取本地文件');
+  await page.getByRole('button',{name:'Send prompt',exact:true}).click();
+  const next=requests(await waitSent(5));
+  await reply(next('local_read',{path:'welcome.js'}));
+  const current=JSON.parse(await waitSent(6)).result;
+  await reply(next('local_edit',{path:'welcome.js',version:current.version,edits:[{old:'hello',new:'STOP'}]}));
+  await button(popup,'approve').waitFor();
+  await page.evaluate(()=>history.pushState({},'','/c/a-different-conversation'));
+  await button(popup,'return-harness').waitFor();
+  assert.equal(await button(popup,'approve').count(),0);
+  assert.equal(context.pages().filter(p=>p.url().startsWith('chrome-extension://')).length,1);
 });

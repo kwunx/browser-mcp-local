@@ -4,9 +4,9 @@
   'use strict';
 
   const editors = 'textarea,[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]';
-  const composerBox = '[data-composer],[data-composer-card],[data-testid="composer"],[data-testid="chat-input"],[data-slot="composer"]';
+  const composerBox = '[data-composer],[data-composer-card],[data-testid="composer"],[data-testid="chat-input"],[data-slot="composer"],[data-type="unified-composer"]';
   const knownEditors = new WeakSet();
-  const sendLabel = /^(?:发送(?:消息|提问|请求|指令)?|send(?: message)?)(?:\s*[(（\[]?\s*(?:(?:ctrl|cmd|⌘|⇧)\s*\+?\s*)?(?:enter|return|回车(?:发送)?|↵|⏎)\s*[)）\]]?)?$/i;
+  const sendLabel = /^(?:发送(?:消息|提问|请求|指令|提示|提示词)?|send(?: message| prompt)?)(?:\s*[(（\[]?\s*(?:(?:ctrl|cmd|⌘|⇧)\s*\+?\s*)?(?:enter|return|回车(?:发送)?|↵|⏎)\s*[)）\]]?)?$/i;
   const sendIcon = [
     '.lucide-arrow-up', '.lucide-send', '.lucide-send-horizontal', '.tabler-icon-arrow-up',
     '[data-lucide="arrow-up"]', '[data-icon="arrow-up"]', '[data-icon="send"]',
@@ -50,7 +50,7 @@
   function composer() {
     const candidates = [...document.querySelectorAll(editors)].filter(node =>
       visible(node) && !node.closest(messages) && !node.parentElement?.closest(editors));
-    const specific = candidates.filter(node => node.closest('[data-composer-input]') || hasComposerHint(node));
+    const specific = candidates.filter(node => node.id === 'prompt-textarea' || node.closest('[data-composer-input]') || hasComposerHint(node));
     if (specific.length) return specific.length === 1 ? specific[0] : null;
     const fallback = candidates.filter(node => node.closest(composerBox) ||
       node.matches('[data-lexical-editor="true"],textarea[placeholder*="消息"],textarea[placeholder*="提问"],textarea[placeholder*="Message"],textarea[placeholder*="输入"]'));
@@ -215,6 +215,10 @@
       const responses = node.querySelectorAll(':scope > div > div > [data-text-interaction-source]');
       return responses.length === 1 ? responses[0] : null;
     }
+    if (node.getAttribute('data-message-author-role') === 'assistant') {
+      const markdown = node.querySelectorAll('.markdown');
+      if (markdown.length) return markdown.length === 1 ? markdown[0] : null;
+    }
     return node.querySelector('[data-message-content],[data-message-body]') || node;
   }
 
@@ -290,6 +294,11 @@
     const partial = '[data-streaming="true"],[data-is-streaming="true"],[aria-busy="true"],[data-status="streaming"]';
     if (busy() || node.matches(partial) || node.querySelector(partial)) return false;
     if (node.matches(nativeAssistant)) return !!body(node);
+    const turn = node.closest('article[data-testid^="conversation-turn-"]');
+    if (turn && !turn.matches(partial) && !turn.querySelector(partial) && body(node)) {
+      const copy = turn.querySelector('button[data-testid="copy-turn-action-button"]');
+      if (copy && !copy.matches(':disabled,[aria-disabled="true"]')) return true;
+    }
     return node.matches('[data-streaming="false"],[data-is-streaming="false"],[aria-busy="false"],[data-status="completed"],[data-status="finished"],[data-status="done"]') ||
       !!node.querySelector('[data-message-complete="true"],[data-testid="copy-turn-action-button"]');
   }
@@ -300,8 +309,8 @@
     const blocks = content.querySelectorAll('pre code');
     if (blocks.length === 1) {
       const clean = content.cloneNode(true);
-      for (const control of clean.querySelectorAll('button,[data-code-block-banner],[data-text-interaction-exclude]')) control.remove();
-      if (clean.textContent.trim() === blocks[0].textContent.trim()) return blocks[0].textContent.trim();
+      for (const control of clean.querySelectorAll('pre,button,[data-code-block-banner],[data-text-interaction-exclude]')) control.remove();
+      if (/^(?:json)?$/i.test(clean.textContent.trim())) return blocks[0].textContent.trim();
     }
     return (content.querySelector('br,p,div') ? content.innerText : content.textContent).trim();
   }
@@ -347,6 +356,7 @@
 
   function fold(element, label, group) {
     if (!element?.isConnected || folded.has(element)) return group;
+    const target = element.closest('article[data-testid^="conversation-turn-"]') || element;
     let details = group;
     if (!details?.isConnected) {
       details = document.createElement('details');
@@ -354,12 +364,12 @@
       summary.style.cssText = 'cursor:pointer;font:13px/1.6 system-ui;color:inherit;padding:6px 12px;overflow-wrap:anywhere;';
       details.style.cssText = 'margin:6px 0;border-radius:10px;background:rgba(112,140,150,.1);';
       details.append(summary);
-      element.before(details);
+      target.before(details);
     }
     details.firstElementChild.textContent = label;
     // Keep the original message where the chat framework mounted it.
-    const display = element.style.display;
-    const sync = () => { element.style.display = details.open ? display : 'none'; };
+    const display = target.style.display;
+    const sync = () => { target.style.display = details.open ? display : 'none'; };
     details.addEventListener('toggle', sync);
     folded.set(element, details);
     sync();
