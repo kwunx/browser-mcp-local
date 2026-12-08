@@ -74,15 +74,16 @@
       action('连接本地文件或文件夹', () => open(adapter.read()));
       if (bypass) action('仅用 Harness 发送', sendPlain);
     } else {
-      action('查看工作区与操作记录', () => post({type:'focus'}));
+      action(state === 'manual' ? '打开手动接管' : '查看工作区与操作记录', () => post({type:'focus'}));
       if (name) {
         action('更换文件或文件夹', () => {
           pause();
           post({type:'replace'});
         });
-        if (state === 'paused' || state === 'manual') action('恢复本地模式', resume);
+        if (state === 'paused') action('恢复本地模式', resume);
+        else if (state === 'manual') action('结束任务并恢复自动模式', resume);
         else action('暂停本地模式', pause);
-        if (state !== 'paused') action('手动接管', () => manual('已切换为手动复制模式。'));
+        action('手动接管', () => manual('已切换为手动复制模式。'));
       }
       action('断开连接', () => end('已断开，草稿已保留。'));
     }
@@ -247,6 +248,8 @@
       if (!valid(binding)) return check();
       switch (msg.type) {
         case 'send': deliver(binding, msg); break;
+        case 'manual-request': manual('请核实上一条消息是否已发送，再继续处理当前任务。'); break;
+        case 'resume-request': resume(); break;
         case 'check':
           post({type:'checked', seq:msg.seq, ok:binding.task === msg.task &&
             (state === 'manual' || (!!binding.session && ['busy','approval'].includes(state)))});
@@ -279,13 +282,15 @@
   adapter.onSend(text => {
     if (stopped || !inScope() || !text.trim()) return false;
     check();
+    // Our manual protocol itself mentions cloud files. Sending it must preserve
+    // the current task; manual mode changes only through the extension controls.
+    if (state === 'paused' || state === 'manual') return false;
     const intent = adapter.intent(text);
     if (intent === 'cloud') {
       if (link?.name) pause();
       else if (link) end('');
       return false;
     }
-    if (state === 'paused' || state === 'manual') return false;
     if (!link) {
       if (intent !== 'local') return false;
       open(text);

@@ -229,7 +229,7 @@ function review(proposal) {
   return section;
 }
 
-function manualControls(transfer, actions, footer, needsQuestion) {
+function manualControls(transfer, actions, footer, needsQuestion, requestDraft) {
   const controls = el('div', undefined, 'field');
   if (transfer) {
     const row = el('div', undefined, 'row');
@@ -255,14 +255,16 @@ function manualControls(transfer, actions, footer, needsQuestion) {
   const input = el('textarea');
   input.id = 'request';
   input.spellcheck = false;
+  input.value = requestDraft || '';
   input.placeholder = needsQuestion ? '例如，分析这个项目的目录结构' : '粘贴完整的 JSON 工具请求';
   const label = el('label', needsQuestion ? '本地任务需求' : 'AI 返回的工具请求');
   label.htmlFor = input.id;
   const run = button('manual', needsQuestion ? '生成问题' : '处理请求', () => actions.manual(input.value.trim()), 'primary');
-  run.disabled = true;
+  run.disabled = !input.value.trim();
   input.addEventListener('input', () => { run.disabled = !input.value.trim(); });
   controls.append(label, input);
-  footer.append(button('back', '返回', actions.back), run);
+  if (!needsQuestion) footer.append(button('resume', '结束手动任务', actions.resume, 'link first'));
+  footer.append(button('back', '回到 Harness', actions.back), run);
   return controls;
 }
 
@@ -287,7 +289,7 @@ export function render(state, actions) {
       footer.append(choose, cancel, button('confirm', draft ? '确认并发送' : '确认连接', actions.confirm, 'primary'));
       break;
     case 'connected':
-      content.append(heading('已连接本地工作区', '回到 Harness 继续对话。关闭此窗口会断开连接。'),
+      content.append(heading(state.paused ? '本地模式已暂停' : '已连接本地工作区', '回到 Harness 继续对话。关闭此窗口会断开连接。'),
         pathLabel(kind, name));
       if (logs?.length) {
         const entries = el('ol', undefined, 'logs');
@@ -295,6 +297,7 @@ export function render(state, actions) {
         content.append(el('h2', '操作记录'), entries);
       } else content.append(scopeFacts(kind));
       footer.append(disconnect, choose, manual);
+      if (state.paused) footer.append(button('resume', '恢复本地模式', actions.resume, 'primary'));
       break;
     case 'approval': {
       const titles = { local_edit: '审核文件修改', local_create_file: '审核新建文件', local_create_directory: '审核新建文件夹' };
@@ -304,8 +307,9 @@ export function render(state, actions) {
       break;
     }
     case 'manual':
-      content.append(heading('手动接管', '只处理当前任务中由 AI 发出的工具请求。'),
-        manualControls(transfer, actions, footer, state.needsQuestion));
+      content.append(heading('手动接管', '回到对话或切换窗口会保留当前任务和粘贴内容。'));
+      if (!state.needsQuestion) content.append(el('p', '如果 Harness 已返回 JSON，直接粘贴到下方，点击“处理请求”。尚未发送时，先把上方消息发到当前对话。执行后，将新生成的结果复制回同一对话，继续等待 AI 回复。'));
+      content.append(manualControls(transfer, actions, footer, state.needsQuestion, state.requestDraft));
       break;
     case 'error':
       content.append(heading('本地操作已暂停'));

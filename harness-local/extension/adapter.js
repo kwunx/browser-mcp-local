@@ -4,7 +4,7 @@
   'use strict';
 
   const editors = 'textarea,[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]';
-  const composerBox = '[data-composer],[data-testid="composer"],[data-testid="chat-input"],[data-slot="composer"]';
+  const composerBox = '[data-composer],[data-composer-card],[data-testid="composer"],[data-testid="chat-input"],[data-slot="composer"]';
   const knownEditors = new WeakSet();
   const sendLabel = /^(?:发送(?:消息|提问|请求|指令)?|send(?: message)?)(?:\s*[(（\[]?\s*(?:(?:ctrl|cmd|⌘|⇧)\s*\+?\s*)?(?:enter|return|回车(?:发送)?|↵|⏎)\s*[)）\]]?)?$/i;
   const sendIcon = [
@@ -13,9 +13,14 @@
     '[class*="lucide--arrow-up]"]', '[class*="lucide--send]"]'
   ].join(',');
   const roles = ['data-message-author-role', 'data-message-role', 'data-role'];
-  const messages = roles.flatMap(attr => ['user', 'assistant'].map(role => '[' + attr + '="' + role + '"]')).join(',');
-  const generating = '[data-stop-generating],button[aria-label="停止生成"],button[aria-label="Stop generating"],[data-testid="stop-button"]';
+  const nativeUser = '[data-chat-flow-kind="user"],[data-chat-flow-kind="steering"]';
+  const nativeAssistant = '[data-chat-flow-kind="assistant-step"]:not([data-chat-group-part="reasoning"])';
+  const messages = [...roles.flatMap(attr => ['user', 'assistant'].map(role => '[' + attr + '="' + role + '"]')),
+    nativeUser, nativeAssistant].join(',');
+  const generating = '[data-stop-generating],button[aria-label="停止生成"],button[aria-label="Stop generating"],[data-testid="stop-button"],[data-composer-card] button[aria-label="停止"],[data-composer-card] button[aria-label="Stop"]';
   const folded = new WeakMap();
+  const sessionAnchors = new WeakMap();
+  let nextSession = 0;
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   let dispatching = false;
   let transmitting = false;
@@ -123,7 +128,18 @@
       if (match) ids.add(match[1]);
     }
     const [id] = ids;
-    return ids.size === 1 && !/^(new|create|undefined|null|default)$/i.test(id) ? id : null;
+    if (ids.size) return ids.size === 1 && !/^(new|create|undefined|null|default)$/i.test(id) ? id : null;
+    // Upstream keys each breadcrumb segment by session ID. Its DOM identity
+    // survives title changes and is replaced when the selected session changes.
+    const headers = [...document.querySelectorAll('header[data-window-drag]')].filter(header =>
+      visible(header) && header.querySelector('[data-conversation-header-leading]') &&
+      header.querySelector('[data-conversation-tabs]'));
+    if (headers.length !== 1) return null;
+    const crumbs = [...headers[0].querySelectorAll('nav[aria-label]')].filter(visible);
+    const anchor = crumbs.length === 1 ? crumbs[0].lastElementChild : null;
+    if (!anchor?.matches('span') || !anchor.querySelector('span')) return null;
+    if (!sessionAnchors.has(anchor)) sessionAnchors.set(anchor, 'harness-dom:' + ++nextSession);
+    return sessionAnchors.get(anchor);
   }
 
   function intent(text) {
@@ -181,20 +197,36 @@
 
   function timeline() {
     return [...document.querySelectorAll(messages)].filter(node =>
-      !node.parentElement?.closest(messages) && (folded.has(node) || visible(node)));
+      !node.parentElement?.closest(messages) && (folded.has(node) || visible(node)) &&
+      !node.querySelector('[data-submission-echo],[data-pending-steering]'));
   }
 
   function author(node) {
-    return roles.map(attr => node.getAttribute(attr)).find(Boolean);
+    const generic = roles.map(attr => node.getAttribute(attr)).find(Boolean);
+    const native = node.matches(nativeUser) ? 'user' : node.matches(nativeAssistant) ? 'assistant' : undefined;
+    if (generic && native && generic !== native) return;
+    return generic || native;
   }
 
   function body(node) {
+    if (node.matches(nativeUser)) return node.querySelector('[data-message-bubble]');
+    if (node.matches(nativeAssistant)) {
+      // Match settled response Markdown only. Reasoning is wrapped one level deeper.
+      const responses = node.querySelectorAll(':scope > div > div > [data-text-interaction-source]');
+      return responses.length === 1 ? responses[0] : null;
+    }
     return node.querySelector('[data-message-content],[data-message-body]') || node;
   }
 
   function matchesText(node, text) {
     const content = body(node);
-    return [content.textContent, content.innerText].some(value => value?.trim() === text.trim());
+    if (!content) return false;
+    const values = [content.textContent, content.innerText];
+    if (values.some(value => value?.trim() === text.trim())) return true;
+    // Rich editors may render protocol paragraphs with extra blank lines.
+    // JSON-escaped file contents remain unchanged by this display normalization.
+    const protocol = text.startsWith('这是本地工作区任务。') || text.startsWith('{"version":1,"taskId":');
+    return protocol && values.some(value => value?.trim().replace(/\n{2,}/g, '\n') === text.trim().replace(/\n{2,}/g, '\n'));
   }
 
   function busy() {
@@ -257,14 +289,20 @@
   function complete(node) {
     const partial = '[data-streaming="true"],[data-is-streaming="true"],[aria-busy="true"],[data-status="streaming"]';
     if (busy() || node.matches(partial) || node.querySelector(partial)) return false;
+    if (node.matches(nativeAssistant)) return !!body(node);
     return node.matches('[data-streaming="false"],[data-is-streaming="false"],[aria-busy="false"],[data-status="completed"],[data-status="finished"],[data-status="done"]') ||
       !!node.querySelector('[data-message-complete="true"],[data-testid="copy-turn-action-button"]');
   }
 
   function rawText(node) {
     const content = body(node);
+    if (!content) return '';
     const blocks = content.querySelectorAll('pre code');
-    if (blocks.length === 1 && content.textContent.trim() === blocks[0].textContent.trim()) return blocks[0].textContent.trim();
+    if (blocks.length === 1) {
+      const clean = content.cloneNode(true);
+      for (const control of clean.querySelectorAll('button,[data-code-block-banner],[data-text-interaction-exclude]')) control.remove();
+      if (clean.textContent.trim() === blocks[0].textContent.trim()) return blocks[0].textContent.trim();
+    }
     return (content.querySelector('br,p,div') ? content.innerText : content.textContent).trim();
   }
 

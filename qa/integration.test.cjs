@@ -29,7 +29,7 @@ const fixture = `<!doctype html><meta charset="utf-8">
   };
 </script>`;
 
-async function setup(t) {
+async function setup(t, html = fixture) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-fixture-'));
   fs.cpSync(path.resolve(__dirname, '../harness-local/extension'), dir, {recursive:true});
   const manifest = require(path.join(dir, 'manifest.json'));
@@ -41,16 +41,16 @@ async function setup(t) {
   const errors = [];
   context.on('weberror', event => errors.push(event.error().message));
   t.after(() => assert.deepEqual(errors, []));
-  await context.route(url, route => route.fulfill({body:fixture,contentType:'text/html'}));
+  await context.route(url, route => route.fulfill({body:html,contentType:'text/html'}));
   const page = await context.newPage();
   await page.goto(url);
-  const input = page.locator('textarea');
+  const input = page.locator('textarea,[data-composer-input][contenteditable]');
   const sent = () => page.evaluate(() => window.sent);
   const button = (popup, action) => popup.locator('[data-action="' + action + '"]');
   async function open(text, click = false) {
     await input.fill(text);
     const popupPromise = context.waitForEvent('page');
-    if (click) await page.locator('[data-send]').click();
+    if (click) await page.locator('[data-send],button[aria-label="发送"]').click();
     else await input.press('Enter');
     const popup = await popupPromise;
     await popup.waitForURL('chrome-extension://' + id + '/index.html**');
@@ -84,7 +84,17 @@ async function setup(t) {
       typeof data === 'string' ? data : JSON.stringify(data), streaming), {data, streaming});
   }
   const read = popup => popup.evaluate(async () => (await file.getFile()).text());
-  return {context, page, input, sent, open, grant, waitSent, reply, read, button};
+  async function clickStatus() {
+    await page.waitForFunction(() => [...document.body.children].some(el =>
+      el.style.getPropertyValue('right') && el.style.getPropertyValue('bottom')));
+    const point = await page.evaluate(() => {
+      const host = [...document.body.children].find(el => el.style.getPropertyValue('right') && el.style.getPropertyValue('bottom'));
+      const rect = host.getBoundingClientRect();
+      return {x:rect.left + 10, y:rect.top + 10};
+    });
+    await page.mouse.click(point.x,point.y);
+  }
+  return {context, page, input, sent, open, grant, waitSent, reply, read, button, clickStatus};
 }
 
 function requests(prompt) {
@@ -199,7 +209,7 @@ test('单文件授权、草稿保护、手动接管和审批冲突', async t => 
   await button(popup,'return-harness').waitFor();
   assert.equal(popup.isClosed(), false);
 });
-test('新会话延迟获得标识、拒绝第二个工作区、云端任务撤销待审批', async t => {
+test('新会话、第二个工作区和真实云端切换，暂停后仍可手动接管', async t => {
   const {context,page,open,grant,input,waitSent,reply,button,read} = await setup(t);
   await page.evaluate(() => {
     delete document.querySelector('main').dataset.conversationId;
@@ -234,6 +244,23 @@ test('新会话延迟获得标识、拒绝第二个工作区、云端任务撤�
   assert.equal(await waitSent(3), '帮我修改云端项目');
   await button(popup,'approve').waitFor({state:'detached'});
   assert.equal(await read(popup), 'hello world\n');
+  await button(popup,'resume').waitFor();
+  await button(popup,'show-manual').click();
+  await popup.locator('#request').fill('列出本地文件夹里的文件');
+  await button(popup,'manual').click();
+  const prompt = await popup.locator('#transfer').inputValue();
+  const next = requests(prompt);
+  const list = next('local_list',{path:'.'});
+  assert.notEqual(list.taskId, req('local_list',{path:'.'}).taskId);
+  await popup.locator('#request').fill(JSON.stringify(list));
+  await button(popup,'manual').click();
+  await popup.waitForFunction(() => document.querySelector('#transfer')?.value.startsWith('{'));
+  assert.equal(JSON.parse(await popup.locator('#transfer').inputValue()).result.entries[0].path,'welcome.js');
+  await button(popup,'resume').click();
+  await button(popup,'show-manual').waitFor();
+  await input.fill('继续检查本地项目');
+  await page.locator('[data-send]').click();
+  assert.notEqual(requests(await waitSent(4))('local_list',{path:'.'}).taskId,list.taskId);
   await Promise.all([popup.waitForEvent('close'), button(popup,'disconnect').click()]);
 });
 
@@ -259,4 +286,97 @@ test('未知编辑器可从页面入口创建手动任务', async t => {
   await popup.waitForFunction(() => document.querySelector('#transfer')?.value.startsWith('{'));
   assert.equal(JSON.parse(await transfer.inputValue()).result.text, 'hello world\n');
   assert.equal((await sent()).length, 0);
+});
+
+test('预连接目录后自动发送失败，手动发送协议仍可粘贴 JSON 并连续处理', async t => {
+  const {context,page,input,grant,sent,waitSent,reply,button,clickStatus} = await setup(t);
+  const opened = context.waitForEvent('page');
+  await clickStatus();
+  const popup = await opened;
+  await button(popup,'pick-directory').waitFor();
+  await grant(popup,'directory');
+  await page.evaluate(() => document.querySelector('[data-send]').addEventListener('click', event => {
+    if (!event.isTrusted) event.preventDefault();
+  }));
+  const question = '看看我的本地文件夹有什么文件？';
+  await input.fill(question);
+  await page.locator('[data-send]').click();
+  await popup.locator('#request').waitFor();
+  const prompt = await popup.locator('#transfer').inputValue();
+  assert.ok(prompt.includes('禁止调用云端文件'));
+  assert.equal(await input.inputValue(), prompt);
+  assert.equal((await sent()).length, 0);
+  // A real click sends the already-filled draft after automatic delivery failed.
+  await page.locator('[data-send]').click();
+  assert.equal(await waitSent(1), prompt);
+  const req = requests(prompt);
+  const list = req('local_list',{path:'.'});
+  await reply(list);
+  await popup.locator('#request').waitFor();
+  await popup.locator('#request').fill(JSON.stringify(list));
+  await button(popup,'back').click();
+  await clickStatus();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await popup.waitForFunction(async () => (await chrome.windows.getCurrent()).state === 'normal');
+  assert.deepEqual(JSON.parse(await popup.locator('#request').inputValue()), list);
+  await button(popup,'manual').click();
+  await popup.waitForFunction(() => document.querySelector('#transfer')?.value.startsWith('{'));
+  const result = await popup.locator('#transfer').inputValue();
+  assert.equal(JSON.parse(result).result.entries[0].path,'welcome.js');
+  await input.fill(result);
+  await page.locator('[data-send]').click();
+  assert.equal(await waitSent(2), result);
+  const read = req('local_read',{path:'welcome.js'});
+  await reply(read);
+  await popup.locator('#request').fill(JSON.stringify(read));
+  await button(popup,'manual').click();
+  await popup.waitForFunction(() => document.querySelector('#transfer')?.value.includes('"text"'));
+  assert.equal(JSON.parse(await popup.locator('#transfer').inputValue()).result.text,'hello world\n');
+  assert.equal(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length,1);
+});
+test('Harness 上游结构自动闭环，无角色或会话属性、无手动回填', async t => {
+  const native = fs.readFileSync(path.join(__dirname,'harness-fixture.html'),'utf8');
+  const {context,page,input,open,grant,waitSent,reply,button,read,sent} = await setup(t,native);
+  const popup = await open('看看我的本地文件夹有什么文件？',true);
+  await grant(popup,'directory');
+  const req = requests(await waitSent(1));
+  const first = req('local_list',{path:'.'});
+  await page.evaluate(raw => {
+    const reasoning = add('assistant',raw);
+    reasoning.dataset.chatGroupPart = 'reasoning';
+  },JSON.stringify(first));
+  await page.waitForTimeout(650);
+  assert.equal((await sent()).length,1);
+  await reply(first,true);
+  await page.waitForTimeout(750);
+  assert.equal((await sent()).length,1);
+  await page.evaluate(() => finishReply());
+  assert.equal(JSON.parse(await waitSent(2)).result.entries[0].path,'welcome.js');
+  await reply(req('local_search',{path:'.',query:'world'}));
+  assert.equal(JSON.parse(await waitSent(3)).result.matches[0].line,1);
+  await reply(req('local_read',{path:'welcome.js'}));
+  const {version} = JSON.parse(await waitSent(4)).result;
+  await page.locator('nav span span').evaluate(el => { el.textContent = 'AI 自动生成的新标题'; });
+  await reply(req('local_edit',{path:'welcome.js',version,edits:[{old:'world',new:'automatic'}]}));
+  await button(popup,'approve').click();
+  assert.equal(JSON.parse(await waitSent(5)).result.written,true);
+  assert.equal(await read(popup),'hello automatic\n');
+  await reply(req('local_read',{path:'welcome.js'}));
+  assert.equal(JSON.parse(await waitSent(6)).result.text,'hello automatic\n');
+  await reply('文件已检查并完成修改。');
+  await page.waitForTimeout(1000);
+  assert.equal(await popup.locator('#request').count(),0);
+  await input.fill('继续查看本地文件');
+  await page.getByRole('button',{name:'发送',exact:true}).click();
+  const next = requests(await waitSent(7));
+  await reply(next('local_read',{path:'welcome.js'}));
+  const snapshot = JSON.parse(await waitSent(8)).result;
+  await reply(next('local_edit',{path:'welcome.js',version:snapshot.version,edits:[{old:'hello',new:'STOP'}]}));
+  await button(popup,'approve').waitFor();
+  // Upstream keys the current breadcrumb by session ID while keeping the composer mounted.
+  await page.locator('nav > span').evaluate(el => el.replaceWith(el.cloneNode(true)));
+  await button(popup,'return-harness').waitFor();
+  assert.equal(await button(popup,'approve').count(),0);
+  assert.equal(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length,1);
 });

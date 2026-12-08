@@ -1,4 +1,4 @@
-本地工作区 · Harness 文件助手 1.0.2
+本地工作区 · Harness 文件助手 1.0.4
 上游参考版本与授权记录
 
 Browser AI Agent
@@ -12,5 +12,11 @@ MIT, Copyright (c) 2026 vincentping@gmail.com
 https://github.com/vincentping/claudeFS/tree/568c42fed5f494fac78fad92f35ee9aa56fce2fe
 参考 src/core/fs/handle-store.js、src/core/diff.js、src/core/confirm.js、src/core/tools/edit-file.js 的句柄管理、差异展示及审批配对思路。
 许可全文见 LICENSE-claudeFS.txt。
+
+DeepSeek Harness
+MIT, Copyright (c) 2026 DeepSeek
+https://github.com/deepseek-ai/deepseek-harness/tree/da0d9842537f4ce472691d53ad9467eaa5a0b0a8
+网页适配参考 ChatNodeSeat.tsx、AssistantMarkdown.tsx、UserContent.tsx、ConversationSession.tsx、InputBar.tsx、MarkdownText.tsx 与 CodeBlock.tsx 的公开 DOM 标记及结构。测试夹具复现相应标记，未引入 Harness 运行时或服务器插件。
+许可全文见 LICENSE-deepseek-harness.txt。
 
 本扩展基于原有本地原型实现，使用独立的 Harness 适配器、对话协议及写前复核流程。以上链接仅用于溯源，运行时资源随包提供。

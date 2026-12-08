@@ -12,7 +12,7 @@ const labels = {
   local_create_file:'新建文件', local_create_directory:'新建文件夹'
 };
 let selected, root, task, pending, draft = '', screen, transfer = '', manual = false;
-let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true;
+let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
 let diagnostics = {};
 const checks = new Map();
 const currentWindow = chrome.windows.WINDOW_ID_CURRENT;
@@ -29,7 +29,7 @@ function show(next, message = '', extra = {}) {
   screen = next;
   const handle = selected || root;
   render({screen, message, logs, draft, name:handle?.name, kind:handle?.kind, transfer,
-    needsQuestion:!task, diagnostics, ...extra}, actions);
+    needsQuestion:!task, diagnostics, paused, ...extra}, actions);
 }
 function send(msg) {
   if (!closed) port.postMessage(msg);
@@ -51,6 +51,7 @@ function invalidate() {
   task = null;
   transfer = '';
   manual = false;
+  paused = false;
   reviewing = false;
   if (pending) pending.reject(fatal('审批已失效。'));
   pending = null;
@@ -68,7 +69,7 @@ function start(question, byHand = false) {
   task = new Task(question, root);
   task.workspace = new Workspace(root);
   transfer = task.prompt;
-  if (byHand) return takeover('请复制下方问题和工具说明，在当前 Harness 对话中发送。');
+  if (byHand) return takeover('请复制下方问题和工具说明，在当前 Harness 对话中发送。', '');
   status('busy');
   send({type:'send', task:task.id, text:transfer, draft:question});
   show('connected', '正在等待 AI 回复。');
@@ -119,10 +120,11 @@ async function decide(yes) {
     }
   }
 }
-function takeover(reason) {
+function takeover(reason, requestDraft = document.getElementById('request')?.value) {
+  paused = false;
   manual = true;
   status('manual', '手动接管');
-  if (!pending) show('manual', reason, {busy:task?.running});
+  if (!pending) show('manual', reason, {busy:task?.running, requestDraft});
   focus(true);
 }
 
@@ -225,7 +227,8 @@ const actions = {
   disconnect:() => finish('disconnect'),
   approve:() => decide(true),
   reject:() => decide(false),
-  showManual:() => takeover(task ? '请先检查上一次发送是否成功，避免重复发送。' : ''),
+  showManual:() => send({type:'manual-request'}),
+  resume:() => send({type:'resume-request'}),
   manual:raw => task ? receive(raw, true) : start(raw, true),
   async returnHarness() {
     try {
@@ -238,9 +241,6 @@ const actions = {
   },
   back() {
     if (!root) return chooseAgain();
-    invalidate();
-    status('connected');
-    show('connected');
     minimize();
   }
 };
@@ -274,9 +274,19 @@ port.onMessage.addListener(msg => {
     case 'manual': takeover(msg.reason); break;
     case 'pause':
       invalidate();
+      paused = true;
       status('paused');
-      show('connected', '已暂停。请在 Harness 输入框旁恢复本地模式。');
+      show('connected', '本次任务已停止。可恢复自动模式开始新任务，或打开手动接管填写新的需求。');
       break;
-    case 'resume': actions.back(); break;
+    case 'resume':
+      if (!root) {
+        chooseAgain();
+        break;
+      }
+      invalidate();
+      status('connected');
+      show('connected');
+      minimize();
+      break;
   }
 });

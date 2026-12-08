@@ -1,0 +1,93 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Harness adapter fixture</title>
+<style>
+body {font:14px system-ui;margin:20px} [data-chat-flow] {white-space:pre-wrap;padding-bottom:170px}
+[data-composer-card] {position:fixed;bottom:24px;left:24px;width:650px;border:1px solid #ccc;padding:12px}
+[data-composer-input] {min-height:60px;white-space:pre-wrap} button {padding:7px}
+</style>
+<!-- Structure follows upstream da0d9842, without generic message-role/session-id attributes. -->
+<header data-window-drag>
+  <div data-conversation-header-leading></div>
+  <nav aria-label="会话层级"><span><span>测试项目</span></span></nav>
+  <div data-conversation-header-corner></div>
+  <div data-conversation-tabs role="tablist"><button role="tab">对话</button><button role="tab">轨迹</button></div>
+</header>
+<div data-chat-flow></div>
+<div data-composer-card>
+  <div data-input-scroll><div contenteditable="true" data-lexical-editor="true" data-composer-input role="textbox" aria-label="发消息或创建任务"><p><br></p></div></div>
+  <button aria-label="语音输入">麦克风</button>
+  <button aria-label="发送" type="button"><svg viewBox="0 0 16 16" width="16" height="16"><path d="M8 1 2 7h5v8h2V7h5Z"/></svg></button>
+</div>
+<script>
+  window.sent = [];
+  let sequence = 0;
+  function editorText() {
+    const input = document.querySelector('[data-composer-input]');
+    return input.innerText;
+  }
+  function seat(kind) {
+    const node = document.createElement('div');
+    node.dataset.chatFlowKind = kind;
+    node.dataset.chatNodeKey = 'node-' + ++sequence;
+    node.dataset.chatAnchorKey = node.dataset.chatNodeKey;
+    document.querySelector('[data-chat-flow]').append(node);
+    return node;
+  }
+  window.add = (role, text, streaming = false) => {
+    const node = seat(role === 'assistant' ? 'assistant-step' : 'user');
+    if (role !== 'assistant') {
+      const bubble = document.createElement('div');
+      bubble.dataset.messageBubble = '';
+      bubble.textContent = text;
+      node.append(bubble);
+      return node;
+    }
+    node.dataset.chatGroupPart = 'response';
+    const root = document.createElement('div');
+    const body = document.createElement('div');
+    const markdown = document.createElement('div');
+    markdown.dataset.response = '';
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    code.textContent = text;
+    pre.append(code);
+    const banner = document.createElement('div');
+    banner.dataset.codeBlockBanner = '';
+    banner.textContent = 'json';
+    const copy = document.createElement('button');
+    copy.textContent = '复制';
+    banner.append(copy);
+    const codeContent = document.createElement('div');
+    codeContent.dataset.codeBlockContent = '';
+    codeContent.append(pre);
+    markdown.append(banner,codeContent);
+    if (streaming) root.dataset.streaming = 'true';
+    else markdown.dataset.textInteractionSource = '';
+    body.append(markdown);
+    root.append(body);
+    node.append(root);
+    return node;
+  };
+  window.finishReply = () => {
+    const node = document.querySelector('[data-chat-flow]').lastElementChild;
+    node.firstChild.removeAttribute('data-streaming');
+    node.querySelector('[data-response]').dataset.textInteractionSource = '';
+  };
+  window.send = () => {
+    const text = editorText();
+    if (!text.trim()) return;
+    sent.push(text);
+    const node = add('user', text);
+    node.firstChild.dataset.submissionEcho = '';
+    setTimeout(() => node.firstChild.removeAttribute('data-submission-echo'), 50);
+    document.querySelector('[data-composer-input]').innerHTML = '<p><br></p>';
+  };
+  document.querySelector('button[aria-label="发送"]').onclick = send;
+  document.querySelector('[data-composer-input]').onkeydown = event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      send();
+    }
+  };
+</script>
