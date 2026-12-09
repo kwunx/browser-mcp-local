@@ -17,8 +17,10 @@ function safeSegment(name) {
 }
 
 export function allowed(name) {
-  return safeSegment(name) && (source.test(name) || /^(?:README|LICENSE|Makefile|Dockerfile|Jenkinsfile|Gemfile|Rakefile|Procfile)$/i.test(name));
+  return safeSegment(name) && (source.test(name) || !!officeFormat(name) || /^(?:README|LICENSE|Makefile|Dockerfile|Jenkinsfile|Gemfile|Rakefile|Procfile)$/i.test(name));
 }
+
+export function officeFormat(name) { return typeof name==='string' ? name.match(/\.(docx|xlsx|pptx)$/i)?.[1].toLowerCase() || null : null; }
 
 export function allowedDir(name) {
   return safeSegment(name) && !ignoredDirs.test(name.normalize('NFKC'));
@@ -37,7 +39,7 @@ export function validatePath(path, kind = 'file') {
 }
 
 function checkHandle(handle) {
-  if (!handle || handle.kind !== 'file' || !allowed(handle.name)) throw Error('只处理已选中的普通项目文本文件。');
+  if (!handle || handle.kind !== 'file' || !allowed(handle.name)) throw Error('只处理已授权的代码、文本和支持的办公文件。');
 }
 export function fatal(message) {
   return Object.assign(Error(message), { fatal: true });
@@ -59,7 +61,7 @@ function withinLimit(bytes) {
   if (bytes > limit) throw Error('单个文件不得超过 1 MiB。');
 }
 
-function checkSecrets(text) {
+export function checkSecrets(text) {
   const assignment = /(?:^|[^\p{L}\p{N}])(?:password|passwd|pwd|secret|secret[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|api[_-]?key|client[_-]?secret|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|authorization|密码|口令|私钥|密钥)["']?\s*[:=]\s*["']?[^"'\s,;}\]]/iu;
   const embedded = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bBearer\s+[\w.+/=-]{8,}|:\/\/[^\s/:@]+:[^\s/@]+@|\b(?:AKIA[A-Z0-9]{16}|gh[pousr]_\w{20,}|sk-[\w-]{16,})/i;
   if (assignment.test(text) || embedded.test(text)) throw Error('检测到疑似凭据，已拦截整个文件。');
@@ -72,6 +74,7 @@ async function sha256(bytes) {
 
 export async function readFile(handle, reserveBytes) {
   checkHandle(handle);
+  if (officeFormat(handle.name)) throw Error('办公文件请使用 local_office_read 读取结构化内容。');
   try {
     const file = await handle.getFile();
     withinLimit(file.size);
@@ -164,6 +167,7 @@ export async function requestWrite(handle) {
 
 export async function writeChecked(handle, snapshot, newText, guard = async () => {}) {
   checkHandle(handle);
+  if (officeFormat(handle.name)) throw Error('办公文件请使用 local_office_edit 修改，不能作为普通文本写入。');
   if (ownership.get(snapshot) !== handle) throw Error('文件与预览不匹配，请重新读取原文件。');
   const data = encodeText(newText, snapshot);
   let stream, committing = false;
@@ -223,6 +227,7 @@ export async function checkNewTarget(root, path, kind) {
 
 // File System Access API 没有原子 create-if-absent，创建前再核对名称和父目录。
 export async function createChecked(root, path, text = '', kind = 'file', guard = async () => {}, expectedParent) {
+  if (kind==='file' && officeFormat(path)) throw Error('首版支持修改已有办公文件，暂不支持新建办公文件。');
   if (kind === 'file') encodeText(text);
   else if (text !== '') throw Error('新建文件夹不能携带文件内容。');
   const create = async () => {
@@ -256,4 +261,49 @@ export async function createChecked(root, path, text = '', kind = 'file', guard 
     await requestWrite(root);
     return await (globalThis.navigator?.locks ? navigator.locks.request('project-create', create) : create());
   } catch (e) { throw ioError(e); }
+}
+
+export async function readOfficeBytes(handle,reserveBytes) {
+  checkHandle(handle);
+  if(!officeFormat(handle.name))throw Error('请选择 docx、xlsx 或 pptx 文件。');
+  try {
+    const file=await handle.getFile();
+    if(file.size>10*1024*1024)throw Error('办公文件不得超过 10 MiB。');
+    reserveBytes?.(file.size);
+    const data=new Uint8Array(await file.arrayBuffer());
+    if(data.length>10*1024*1024)throw Error('办公文件不得超过 10 MiB。');
+    const snapshot=Object.freeze({data,bytes:data.length,lastModified:file.lastModified,digest:await sha256(data)});
+    ownership.set(snapshot,handle);
+    return snapshot;
+  }catch(e){throw ioError(e);}
+}
+
+export async function writeOfficeBytes(handle,snapshot,data,guard=async()=>{}) {
+  checkHandle(handle);
+  if(!officeFormat(handle.name)||ownership.get(snapshot)!==handle)throw Error('办公文件与审批原件不匹配。');
+  if(!(data instanceof Uint8Array)||data.length>10*1024*1024)throw Error('办公文件写入数据无效或过大。');
+  let stream,committing=false;
+  try {
+    await requestWrite(handle);
+    const expected=await sha256(data);
+    await guard();
+    unchanged(await readOfficeBytes(handle),snapshot);
+    if(expected===snapshot.digest)return snapshot;
+    stream=await handle.createWritable({mode:'exclusive'});
+    await guard();
+    await stream.write(data);
+    await guard();
+    unchanged(await readOfficeBytes(handle),snapshot);
+    await guard();
+    committing=true;
+    await stream.close();
+    await guard();
+    const saved=await readOfficeBytes(handle);
+    if(saved.digest!==expected)throw Error('回读内容不一致。');
+    return saved;
+  }catch(e){
+    if(committing)throw fatal('办公文件写入结果未能确认，请在本地检查，勿重复写入。');
+    if(stream){try{await stream.abort();}catch{/* The temporary stream may be closed. */}}
+    throw ioError(e);
+  }
 }

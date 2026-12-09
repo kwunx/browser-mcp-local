@@ -1,4 +1,4 @@
-本地工作区 · AI 文件助手 1.0.6
+本地工作区 · AI 文件助手
 上游参考版本与授权记录
 
 Browser AI Agent
@@ -19,4 +19,14 @@ https://github.com/deepseek-ai/deepseek-harness/tree/da0d9842537f4ce472691d53ad9
 网页适配参考 ChatNodeSeat.tsx、AssistantMarkdown.tsx、UserContent.tsx、ConversationSession.tsx、InputBar.tsx、MarkdownText.tsx 与 CodeBlock.tsx 的公开 DOM 标记及结构。测试夹具复现相应标记，未引入 Harness 运行时或服务器插件。
 许可全文见 LICENSE-deepseek-harness.txt。
 
-本扩展基于原有本地原型实现，使用独立的 Harness 适配器、对话协议及写前复核流程。以上链接仅用于溯源，运行时资源随包提供。
+fflate 0.8.2
+MIT, Copyright (c) 2023 Arjun Barrett
+https://github.com/101arrowz/fflate/tree/v0.8.2
+原样随包提供 npm fflate@0.8.2 的 esm/browser.js，位置 vendor/fflate.js，仅调用同步压缩和流式解压接口；运行时不连接 CDN，也不执行其异步 Worker 接口。办公文件 ZIP 校验、OOXML 解析和修改逻辑由本项目实现。
+下载来源 https://cdn.jsdelivr.net/npm/fflate@0.8.2/esm/browser.js
+独立核验来源 https://unpkg.com/fflate@0.8.2/?meta
+vendor/fflate.js: 89198 bytes, SHA-256 (base64) jMH2h+AVnpd63ba4XidNvRHmIs8VH0/Le4XUliLqQ+c=
+LICENSE-fflate.txt: 1069 bytes, SHA-256 (base64) gF9ssou4ttOgut2DyTvM2WcfoBo7S5K3BCsHQzJawkM=
+许可全文见 LICENSE-fflate.txt。
+
+本扩展基于原有本地原型实现，使用独立的站点适配器、对话协议及写前复核流程。以上链接仅用于溯源，运行时资源随包提供。

@@ -1,7 +1,8 @@
 import {
   allowed, allowedDir, checkLocation, checkNewTarget, createChecked, encodeText, fatal,
-  ioError, readFile, resolveEntry, unchanged, validatePath, writeChecked
+  ioError, officeFormat, readFile, readOfficeBytes, resolveEntry, unchanged, validatePath, writeChecked
 } from './files.js';
+import {readOfficeFile, stageOffice, saveOffice} from './office-files.js';
 
 const pageSize = 100;
 const readLimit = 16 * 1024;
@@ -11,7 +12,7 @@ const encoder = new TextEncoder();
 export function validateSelection(handle) {
   if (handle?.kind === 'file' && allowed(handle.name)) return;
   if (handle?.kind === 'directory' && allowedDir(handle.name) && typeof handle.resolve === 'function') return;
-  throw Error('请重新选择项目目录或允许的文本文件。隐藏项、密钥和依赖目录不可选。');
+  throw Error('请选择项目目录、文本或 docx/xlsx/pptx 文件。隐藏项、密钥和依赖目录不可选。');
 }
 
 function sliceText(text, startLine = 1, endLine) {
@@ -65,8 +66,9 @@ function replaceEdits(snapshot, edits) {
 }
 
 // 目录枚举和搜索复用相同过滤策略。禁止继续使用已失效的权限或越界句柄。
-async function readCandidate(handle, reserveBytes) {
+async function readCandidate(handle, reserveBytes, guard) {
   try {
+    if(officeFormat(handle.name))return await readOfficeFile(handle,reserveBytes,guard);
     return await readFile(handle, reserveBytes);
   } catch (e) {
     if (e.fatal) throw e;
@@ -99,8 +101,9 @@ async function list(root, path, offset, guard) {
     if (cursor++ < offset) continue;
     if (entries.length === pageSize) return {entries, nextOffset: cursor - 1};
     const {handle} = entry;
-    if (handle.kind === 'file' && !await readCandidate(handle)) continue;
-    entries.push({path: entry.path, kind: handle.kind});
+    if (handle.kind === 'file' && !await readCandidate(handle,undefined,guard)) continue;
+    const format=handle.kind==='file' && officeFormat(handle.name);
+    entries.push({path: entry.path, kind: handle.kind,...(format?{format}:{} )});
   }
   return {entries, nextOffset: null};
 }
@@ -136,11 +139,20 @@ async function search(root, path, query, guard) {
       return;
     }
     scanned++;
-    const snapshot = await readCandidate(handle, reserve);
+    const snapshot = await readCandidate(handle, reserve,guard);
     if (!snapshot) return;
     if (handle.name.includes(query)) matches.push({path: current, kind: 'name'});
     if (matches.length >= 30) {
       truncated = true;
+      return;
+    }
+    if(snapshot.model) {
+      for(const unit of snapshot.model.units) {
+        const at=unit.text.indexOf(query);
+        if(at<0)continue;
+        matches.push({path:current,unit:unit.id,section:unit.section,location:unit.location,text:unit.text.slice(Math.max(0,at-60),at+120)});
+        if(matches.length>=30){truncated=true;break;}
+      }
       return;
     }
     const lines = snapshot.text.split('\n');
@@ -161,6 +173,7 @@ async function search(root, path, query, guard) {
 export class Workspace {
   #root;
   #reads = new Map();
+  #officeReads = new Map();
   #running = false;
 
   constructor(handle) {
@@ -194,6 +207,33 @@ export class Workspace {
         return list(root, path, args.offset ?? 0, guard);
       case 'local_search':
         return search(root, path, args.query, guard);
+      case 'local_office_read': {
+        const handle=await resolveEntry(root,path,'file');
+        const snapshot=await readOfficeFile(handle,undefined,guard);
+        const result=snapshot.model.read(args),version=crypto.randomUUID();
+        this.#officeReads.set(path,{snapshot,handle,version});
+        return {path,version,...result};
+      }
+      case 'local_office_edit': {
+        const base=this.#officeReads.get(path);
+        if(!base||args.version!==base.version)throw Error('请先用 local_office_read 读取当前办公文件并引用最新版本。');
+        const {snapshot,handle}=base;
+        const verify=async()=>{
+          await guard();
+          const current=await resolveEntry(root,path,'file');
+          if(!await current.isSameEntry(handle))throw Error('办公文件身份已变化，请重新读取。');
+        };
+        await verify();
+        unchanged(await readOfficeBytes(handle),snapshot.raw);
+        const plan=await stageOffice(snapshot,args.edits);
+        await guard();
+        const accepted=await approve({tool,path,format:plan.format,changes:plan.changes,before:plan.before,after:plan.after});
+        if(!accepted)return {rejected:true};
+        this.#officeReads.delete(path);
+        await verify();
+        const saved=await saveOffice(handle,snapshot,plan,verify);
+        return {path,written:true,bytes:saved.bytes,format:plan.format,...(plan.format==='xlsx'?{recalculateOnOpen:true}:{})};
+      }
       case 'local_read': {
         const handle = await resolveEntry(root, path, 'file');
         await guard();
@@ -227,6 +267,7 @@ export class Workspace {
       case 'local_create_directory': {
         const kind = tool === 'local_create_file' ? 'file' : 'directory';
         const after = kind === 'file' ? args.text : '';
+        if(kind==='file'&&officeFormat(path))throw Error('首版暂不支持新建办公文件，请选择现有 docx/xlsx/pptx 文件。');
         if (kind === 'file') encodeText(after);
         const {parent} = await checkNewTarget(root, path, kind);
         await guard();
