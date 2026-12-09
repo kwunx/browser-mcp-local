@@ -5,7 +5,7 @@
   if (!inScope()) return;
 
   let link = null, state = 'idle', notice = '', bypass = false;
-  let stopped = false;
+  let stopped = false, position=null, dragging=null, dragged=false;
   const host = document.createElement('div');
   const shadow = host.attachShadow({mode:'closed'});
   const style = document.createElement('style');
@@ -20,19 +20,33 @@
     '.active:before{background:#169976} .warn:before{background:#bf791c}',
     'section{position:absolute;right:0;bottom:40px;width:min(310px,80vw);max-height:45vh;overflow:auto;border-radius:14px;padding:9px}',
     'section button{width:100%} p{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 12px;color:#546663}',
+    '.ball{width:52px;height:52px;border-radius:50%;justify-content:center;padding:0;touch-action:none;cursor:grab;font-size:22px}.ball:before{position:absolute;right:1px;bottom:3px;border:3px solid white;width:9px;height:9px}.ball span{display:none}.step{position:absolute;bottom:62px;right:0;max-width:min(270px,80vw);width:max-content;max-height:4.5em;overflow:hidden;padding:8px 12px;border-radius:12px;background:#163c38;color:white;box-shadow:0 4px 18px #1233;overflow-wrap:anywhere;pointer-events:none}.ball.warn{box-shadow:0 0 0 3px #f6c77788}.ball.active{background:#e4f7f1}',
     '.warn{color:#855717} [hidden]{display:none!important}'
   ].join('');
   const chip = document.createElement('button');
   chip.type = 'button';
   const label = document.createElement('span');
   chip.append(label, document.createTextNode('⌄'));
+  const step=document.createElement('div');step.className='step';step.setAttribute('role','status');step.setAttribute('aria-live','polite');step.hidden=true;
   const panel = document.createElement('section');
   panel.hidden = true;
-  shadow.append(style, chip, panel);
+  shadow.append(style, chip, step, panel);
 
   function place() {
     if (!document.body || stopped) return;
     if (!host.isConnected) document.body.append(host);
+    if(position){
+      const bounds=host.getBoundingClientRect();
+      const width=bounds.width||52,height=bounds.height||52;
+      const coords={x:Math.max(8,Math.min(innerWidth-width-8,position.x)),y:Math.max(64,Math.min(innerHeight-height-8,position.y))};
+      host.style.setProperty('left',coords.x+'px','important');host.style.setProperty('top',coords.y+'px','important');host.style.setProperty('right','auto','important');host.style.setProperty('bottom','auto','important');
+      step.style.top=position.y<140?'62px':'auto';step.style.bottom=position.y<140?'auto':'62px';
+      step.style.right=position.x<innerWidth/2?'auto':'0';step.style.left=position.x<innerWidth/2?'0':'auto';
+      panel.style.right=position.x<innerWidth/2?'auto':'0';panel.style.left=position.x<innerWidth/2?'0':'auto';
+      return;
+    }
+    step.style.right='0';step.style.left='auto';step.style.top='auto';step.style.bottom='62px';
+    panel.style.left='auto';panel.style.right='0';
     const rect = adapter.composer()?.getBoundingClientRect();
     const near = rect && rect.width && rect.top > 60 && rect.top < innerHeight;
     const right = near ? Math.max(12, Math.min(innerWidth - 344, innerWidth - rect.right)) : 18;
@@ -63,7 +77,12 @@
     const status = {opening:'等待授权', busy:'处理中', approval:'请审批', paused:'已暂停', manual:'手动接管'};
     chip.className = 'chip ' + (problem ? 'warn' : name ? 'active' : '');
     label.textContent = notice || (name ? '本地 · ' + name : '连接本地') + (status[state] ? ' · ' + status[state] : '');
+    const ball=!!link?.collapsed;
+    if(ball)chip.classList.add('ball');
+    chip.setAttribute('aria-label',ball?'展开本地工作区':label.textContent);
     chip.title = label.textContent;
+    chip.lastChild.textContent=ball?'✦':'⌄';
+    step.hidden=!ball||!link?.step||state==='connected';step.textContent=link?.step||'';
     panel.replaceChildren();
     if (notice) detail(notice);
     if (name) detail('当前对话 · ' + name);
@@ -72,7 +91,7 @@
       action('连接本地文件或文件夹', () => open(adapter.read()));
       if (bypass) action('仅用 ' + WorkspaceSite.label(location.href) + ' 发送', sendPlain);
     } else {
-      action(state === 'manual' ? '打开手动接管' : '查看工作区与操作记录', () => post({type:'focus'}));
+      action(state === 'manual' ? '打开手动接管' : '查看工作区与操作记录', reveal);
       if (name) {
         action('更换文件或文件夹', () => {
           pause();
@@ -88,11 +107,28 @@
     place();
   }
   chip.onclick = event => {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || dragged) {dragged=false;return;}
+    if(link?.collapsed)return reveal();
     if (!link && !notice && !bypass) return open(adapter.read());
     panel.hidden = !panel.hidden;
     paint();
   };
+  chip.addEventListener('pointerdown',e=>{
+    if(!e.isTrusted || !link?.collapsed || e.button!==0)return;
+    const r=host.getBoundingClientRect();dragging={x:e.clientX,y:e.clientY,left:r.left,top:r.top};dragged=false;chip.setPointerCapture(e.pointerId);
+  });
+  chip.addEventListener('pointermove',e=>{
+    if(!dragging)return;
+    const dx=e.clientX-dragging.x,dy=e.clientY-dragging.y;
+    if(Math.hypot(dx,dy)>4)dragged=true;
+    if(dragged){position={x:dragging.left+dx,y:dragging.top+dy};place();}
+  });
+  chip.addEventListener('pointerup',()=>{dragging=null;});
+  chip.addEventListener('pointercancel',()=>{dragging=null;dragged=false;});
+  async function reveal(){
+    if(!link)return;
+    try{const result=await chrome.runtime.sendMessage({type:'reveal'});if(!result?.opened)post({type:'reveal'});}catch{post({type:'reveal'});}
+  }
   document.addEventListener('pointerdown', e => { if (e.target !== host) panel.hidden = true; }, true);
 
   function post(message) {
@@ -109,6 +145,7 @@
     state = 'idle';
     notice = reason;
     bypass = allowPlain;
+    position=null;host.style.removeProperty('left');host.style.removeProperty('top');
     panel.hidden = !allowPlain;
     paint();
   }
@@ -143,6 +180,7 @@
     link.task = null;
     link.firstSend = false;
     state = 'paused';
+    link.step='本地操作已暂停';
     notice = '';
     post({type:'pause'});
     paint();
@@ -158,6 +196,7 @@
     if (!link) return;
     link.unwatch?.();
     state = 'manual';
+    link.step='需要处理异常，请展开工作区';
     notice = reason;
     post({type:'manual', reason});
     paint();
@@ -193,6 +232,7 @@
     if (!valid(binding) || state === 'paused' || state === 'manual') return;
     const initial = msg.draft !== undefined;
     binding.task = msg.task;
+    binding.hadTask=true;
     state = 'busy';
     binding.firstSend = false;
     paint();
@@ -221,6 +261,7 @@
       } else {
         binding.group = adapter.fold(user, '本地操作 ' + binding.steps + ' 项 · ' + msg.summary, binding.group);
       }
+      binding.step='正在等待 AI 回复';paint();
       binding.unwatch = adapter.watchReply((raw, element) => {
         if (!active()) return;
         binding.lastReply = Array.isArray(element) ? element : [element];
@@ -256,6 +297,9 @@
     port.onMessage.addListener(msg => {
       if (!valid(binding)) return check();
       switch (msg.type) {
+        case 'visibility': binding.collapsed=msg.collapsed;paint(); break;
+        case 'attention': binding.step=state==='approval'?'等待你审批修改':'需要查看工作区';paint(); break;
+        case 'progress': binding.step=msg.text;paint(); break;
         case 'send': deliver(binding, msg); break;
         case 'manual-request': manual('请核实上一条消息是否已发送，再继续处理当前任务。'); break;
         case 'resume-request': resume(); break;
@@ -274,6 +318,9 @@
           if (msg.state === 'paused' && state !== 'paused') return;
           if (state === 'paused' && msg.state !== 'opening' && msg.state !== 'paused') return;
           state = msg.state;
+          if(state==='connected')binding.step=binding.hadTask?'任务已完成':'本地工作区已连接';
+          if(state==='approval')binding.step='等待你审批修改';
+          if(state==='paused')binding.step='本地操作已暂停';
           binding.name = msg.name;
           binding.logs = msg.logs;
           if (msg.task !== undefined) binding.task = msg.task;

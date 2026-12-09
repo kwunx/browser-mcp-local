@@ -16,16 +16,29 @@ let selected, root, task, pending, draft = '', screen, transfer = '', manual = f
 let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
 let diagnostics = {}, site = 'AI 网页', manualReason = '';
 const checks = new Map();
-const side = params.get('surface') === 'side';
+const side = params.get('surface') === 'owner';
+const ui = new BroadcastChannel('workspace-ui-'+params.get('key'));
+let latestUI, uiRevision=0, ownerCollapsed=false;
+function publish() { if(latestUI)ui.postMessage({type:'state',state:latestUI,handle:selected||root,revision:uiRevision}); }
+ui.onmessage=event=>{
+  const msg=event.data;
+  if(msg?.type==='hello') { ownerCollapsed=false;publish(); send({type:'visibility',collapsed:false}); return; }
+  if(msg?.type==='bye') { ownerCollapsed=true;send({type:'visibility',collapsed:true}); return; }
+  if(closed || msg?.revision!==uiRevision)return;
+  if(msg.type==='draft' && screen==='manual' && typeof msg.value==='string' && msg.value.length<=3*1024*1024) {latestUI.requestDraft=msg.value;return;}
+  if(msg.type==='picked' && screen==='pick') {
+    try {validateSelection(msg.handle);selected=msg.handle;show('confirm');} catch(e){show('pick',e.message);}
+  } else if(msg.type==='action' && Object.hasOwn(actions,msg.action)) actions[msg.action](msg.value);
+};
+chrome.tabs.getCurrent().then(tab=>tab&&chrome.tabs.update(tab.id,{autoDiscardable:false})).catch(()=>{});
 async function returnToChat() {
   const tab = await chrome.tabs.update(Number(params.get('tab')), {active:true});
   await chrome.windows.update(tab.windowId, {focused:true});
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if(message?.type==='activate-sidepanel' && sender.id===chrome.runtime.id && !sender.tab && closed && side) { location.replace('sidepanel.html'); return; }
   if (closed || message?.type !== 'locate-workspace' || sender.id !== chrome.runtime.id || sender.tab) return;
   chrome.windows.getCurrent().then(
-    window => respond({type:'workspace', windowId:window.id}),
+    window => respond({type:'workspace', windowId:window.id,viewURL:chrome.runtime.getURL('panel-view.html')+location.hash}),
     () => respond({type:'unavailable'})
   );
   return true;
@@ -34,8 +47,19 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 function show(next, message = '', extra = {}) {
   screen = next;
   const handle = selected || root;
-  render({screen, message, logs, draft, name:handle?.name, kind:handle?.kind, transfer,
-    needsQuestion:!task, diagnostics, paused, site, ...extra}, actions);
+  latestUI={screen, message, logs, draft, name:handle?.name, kind:handle?.kind, transfer,
+    needsQuestion:!task, diagnostics, paused, site, ...extra};
+  uiRevision++;
+  render(latestUI, actions); publish();
+  if(side){
+    const note=document.createElement('p');note.className='subtle';note.textContent='此标签页维持本地连接，可留在后台。请保持此页打开。';
+    document.getElementById('workspace').append(note);
+  }
+  if(!side){
+    const collapse=document.createElement('button');collapse.type='button';collapse.className='collapse-toggle';collapse.dataset.action='collapse';collapse.textContent='收起为悬浮球';
+    collapse.onclick=()=>{ownerCollapsed=true;send({type:'visibility',collapsed:true});returnToChat().catch(()=>{});};
+    document.getElementById('workspace').prepend(collapse);
+  }
 }
 function send(msg) {
   if (!closed) port.postMessage(msg);
@@ -45,7 +69,7 @@ function status(state, notice = '') {
 }
 function focus() {
   // A visible side panel keeps its task and approvals in the current window.
-  if (side) return;
+  if (side || ownerCollapsed) { send({type:'attention'}); return; }
   chrome.tabs.getCurrent().then(tab => tab && chrome.tabs.update(tab.id,{active:true})).catch(()=>{});
 }
 function minimize() {
@@ -67,10 +91,8 @@ function finish(type) {
   send({type});
   invalidate();
   closed = true;
-  if (side) {
-    show('disconnected', '本地工作区已断开，请在聊天页重新连接。');
-    location.replace('sidepanel.html#idle');
-  } else window.close();
+  ui.postMessage({type:'closed'});
+  ui.close(); window.close();
 }
 
 function start(question, byHand = false) {
@@ -80,6 +102,7 @@ function start(question, byHand = false) {
   transfer = task.prompt;
   if (byHand) return takeover('请复制下方问题和工具说明，在当前 ' + site + ' 对话中发送。', '');
   status('busy');
+  send({type:'progress',text:'正在发送需求'});
   send({type:'send', task:task.id, text:transfer, draft:question});
   show('connected', '正在等待 AI 回复。');
 }
@@ -153,6 +176,7 @@ async function receive(raw, fromManual = false) {
       return;
     }
     const summary = labels[req.tool] + ' · ' + req.args.path;
+    send({type:'progress',text:'正在'+summary});
     if (!manual) send({type:'fold',summary});
     let result, error;
     try {
@@ -175,6 +199,7 @@ async function receive(raw, fromManual = false) {
     } else {
       status('busy');
       show('connected');
+      send({type:'progress',text:'正在回传结果'});
       send({type:'send', task:active.id, text:transfer, summary:summary + ' · ' + detail});
       if (req.tool.startsWith('local_create') || ['local_edit','local_office_edit'].includes(req.tool)) minimize();
     }
@@ -267,6 +292,7 @@ port.onDisconnect.addListener(() => {
     ? '无法建立与 ' + site + ' 的连接。请回到原页面刷新，再点“连接本地”重试。'
     : '与 ' + site + ' 的连接已断开，授权及待审批操作已失效。请回到原页面重新连接。');
   focus();
+  if(side)setTimeout(()=>window.close(),500);
 });
 port.onMessage.addListener(msg => {
   switch (msg.type) {
@@ -277,6 +303,7 @@ port.onMessage.addListener(msg => {
       diagnostics = msg.diagnostics || {};
       show('pick', !composerKnown ? '未识别到输入框，连接后可手动复制问题和结果。' : !side ? '当前浏览器未能启用原生侧栏，使用普通扩展标签页。选择后会返回聊天，审批时切回本页。' : '');
       break;
+    case 'reveal': ownerCollapsed=false;send({type:'visibility',collapsed:false});chrome.tabs.getCurrent().then(tab=>tab&&chrome.tabs.update(tab.id,{active:true})); break;
     case 'focus': focus(['approval','manual'].includes(screen)); break;
     case 'replace': chooseAgain(); break;
     case 'start': start(msg.draft); break;

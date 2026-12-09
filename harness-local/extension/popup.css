@@ -145,3 +145,5 @@ pre, .code { white-space: pre-wrap; overflow-wrap: anywhere; }
   .options { flex-direction: column; }
   .option svg { display: none; }
 }
+
+.collapse-toggle { align-self: flex-end; flex: none; font-size: 12px; padding: 5px 10px; color: var(--muted); border-color: var(--line); }

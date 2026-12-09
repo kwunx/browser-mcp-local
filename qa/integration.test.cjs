@@ -496,3 +496,24 @@ test('同一轮分段说明与工具 JSON 自动处理，无手动回填',async 
   assert.equal(await button(owner,'manual').count(),0);
   assert.equal(await owner.locator('#request').count(),0);
 });
+
+test('普通工作区标签页收起为悬浮球，原授权和审批保持有效',async t=>{
+  const {page,open,grant,waitSent,reply,button,read}=await setup(t);
+  const owner=await open('读取本地文件',true);await grant(owner,'file');
+  const req=requests(await waitSent(1));
+  await button(owner,'collapse').click();
+  await reply(req('local_read',{path:'welcome.js'}));
+  const snapshot=JSON.parse(await waitSent(2)).result;
+  await reply(req('local_edit',{path:'welcome.js',version:snapshot.version,edits:[{old:'world',new:'companion'}]}));
+  await button(owner,'approve').waitFor();assert.equal(await read(owner),'hello world\n');
+  const chatCDP=await page.context().newCDPSession(page);
+  const tree=await chatCDP.send('Accessibility.getFullAXTree');
+  assert.ok(tree.nodes.some(n=>n.name?.value==='展开本地工作区'));
+  assert.ok(tree.nodes.some(n=>n.name?.value?.includes('等待你审批修改')));
+  const point=await page.evaluate(()=>{const host=[...document.body.children].find(el=>el.style.getPropertyValue('right')&&el.style.getPropertyValue('bottom'));const r=host.getBoundingClientRect();return {x:r.left+26,y:r.top+26};});
+  await page.mouse.click(point.x,point.y);
+  await button(owner,'approve').click();
+  assert.equal(JSON.parse(await waitSent(3)).result.written,true);
+  assert.equal(await read(owner),'hello companion\n');
+  await chatCDP.detach();
+});

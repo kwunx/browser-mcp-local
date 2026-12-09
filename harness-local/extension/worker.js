@@ -2,13 +2,27 @@ importScripts('sites.js');
 const entry = 'index.html';
 let opening = false, panelRequest = null;
 chrome.runtime.onMessage.addListener((msg,sender,respond)=>{
+  if(msg?.type==='collapse-panel' && sender.id===chrome.runtime.id && !sender.tab && sender.url?.split('#')[0]===chrome.runtime.getURL('panel-view.html')) {
+    // Older native panels lack close(). Disable then re-enable the global
+    // panel in the worker, which survives destruction of the presentation.
+    chrome.sidePanel.setOptions({enabled:false}).then(()=>chrome.sidePanel.setOptions({enabled:true,path:'sidepanel.html'})).then(()=>respond({closed:true}),()=>respond({closed:false}));return true;
+  }
   if(msg?.type!=='panel-binding' || sender.id!==chrome.runtime.id || sender.tab ||
-    sender.url?.split('#')[0]!==chrome.runtime.getURL('sidepanel.html') || !panelRequest)return;
+    sender.url?.split('#')[0]!==chrome.runtime.getURL('sidepanel.html'))return;
+  if(!panelRequest){
+    chrome.runtime.sendMessage({type:'locate-workspace'}).then(owner=>respond(owner?.viewURL?{url:owner.viewURL}:{error:'请在聊天页重新连接。'}),()=>respond({error:'请在聊天页重新连接。'}));return true;
+  }
   const request=panelRequest;
   request.ready.then(result=>respond(result.surface==='side'?{url:request.url}:{error:result.error||'侧栏未连接，请回到聊天页重新连接。'}),()=>respond({error:'侧栏连接失败，请重新连接。'}));
   return true;
 });
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
+  if ((msg?.type !== 'open' && msg?.type !== 'reveal') || !sender.tab || sender.frameId !== 0 || sender.id !== chrome.runtime.id || !WorkspaceSite.allowed(sender.url)) return;
+  if(msg.type==='reveal') {
+    if(chrome.sidePanel?.open)chrome.sidePanel.open({tabId:sender.tab.id}).then(()=>respond({opened:true}),()=>respond({opened:false}));
+    else respond({opened:false});
+    return true;
+  }
   if (msg?.type !== 'open' || !sender.tab || sender.frameId !== 0 ||
       sender.id !== chrome.runtime.id || !/^[a-f0-9]{32}$/.test(msg.key)) return;
   if (!WorkspaceSite.allowed(sender.url)) return;
@@ -20,7 +34,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   // message/API first loses activation in Chrome and cannot open the panel.
   const nativeOpen=chrome.sidePanel?.open ? chrome.sidePanel.open({tabId:sender.tab.id}).then(()=>true,()=>false) : Promise.resolve(false);
   const ready=openWorkspace(sender,msg.key,nativeOpen);
-  panelRequest={url:chrome.runtime.getURL(entry)+'#'+params,ready};
+  panelRequest={url:chrome.runtime.getURL('panel-view.html')+'#'+params,ready};
   ready.then(result=>{
     if(result.surface==='side')chrome.runtime.sendMessage({type:'activate-sidepanel'}).catch(()=>{});
     respond(result);
@@ -36,10 +50,8 @@ async function openWorkspace(sender, key, nativeOpen) {
   } catch { /* No live owner. Worker sleep never owns handles. */ }
   const params = new URLSearchParams({tab:sender.tab.id, key});
   if (sender.documentId) params.set('doc', sender.documentId);
-  if (await nativeOpen) return {opened:true,surface:'side'};
-  // Chromium 108 and vendor builds without a usable Side Panel API: a normal
-  // extension tab is a secure top-level file picker, never a popup window.
-  params.set('surface','tab');
-  await chrome.tabs.create({windowId:sender.tab.windowId, active:true, url:chrome.runtime.getURL(entry)+'#'+params});
-  return {opened:true, surface:'tab'};
+  const native=await nativeOpen;
+  params.set('surface',native?'owner':'tab');
+  await chrome.tabs.create({windowId:sender.tab.windowId, active:!native, url:chrome.runtime.getURL(entry)+'#'+params});
+  return {opened:true,surface:native?'side':'tab'};
 }
