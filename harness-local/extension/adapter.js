@@ -156,7 +156,7 @@
 
   function intent(text) {
     const message = text.trim();
-    const object = /文件|目录|项目|工程|代码|源码|文档|脚本|仓库|工作区|配置|文件夹|[\w-]+\.\w+\b/i;
+    const object = /文件|目录|项目|工程|代码|源码|文档|表格|工作簿|幻灯片|演示文稿|\b(?:ppt|excel|word)\b|脚本|仓库|工作区|配置|文件夹|[\w-]+\.\w+\b/i;
     if (/云端|云上|云环境|服务器上/.test(message) && object.test(message)) return 'cloud';
     if (/^(什么是|解释一下|介绍一下|请问什么是)/.test(message)) return 'normal';
     const local = /本地|本机|电脑[上里中]|我的电脑|桌面[上里中]|硬盘[上里中]|[a-z]:[\\/]|\/(?:home|Users)\//i;

@@ -120,3 +120,16 @@ test('result metadata, errors, and escaped UTF-8 all count toward the 128 KiB tr
   task.result(final, {text: 'x'.repeat(remaining)});
   assert.throws(() => task.result(final, {text: ''}), /上限/);
 });
+
+test('office prompts and strict schemas cover sections, typed cells and exact unit edits',async()=>{
+  const task=new Task('修改此表格',{kind:'file',name:'示例.xlsx'});
+  assert.match(task.prompt,/"tool":"local_office_read"/);
+  assert.match(task.prompt,/local_office_edit/);
+  const office=overrides=>send(task,{requestId:'office',tool:'local_office_edit',args:{path:'示例.xlsx',version:'v1',edits:[{id:'sheet1/A1',old:'',new:'21',type:'number'}]},...overrides});
+  for(const edits of [[{id:'sheet1/A1',old:'',new:'2',type:'shell'}],[{id:'sheet1/A1',old:'',new:'2',skipApproval:true}],[{old:'',new:'2'}]])
+    await assert.rejects(office({args:{path:'示例.xlsx',version:'v1',edits}}));
+  assert.equal((await office()).args.edits[0].old,'');
+  const read=await send(task,{requestId:'section',tool:'local_office_read',args:{path:'示例.xlsx',section:'sheet1',offset:0,limit:20,sectionOffset:0}});
+  assert.equal(read.tool,'local_office_read');
+  await assert.rejects(send(task,{requestId:'bad',tool:'local_office_read',args:{path:'示例.xlsx',sectionOffset:-1}}));
+});

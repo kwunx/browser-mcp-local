@@ -206,6 +206,19 @@ function review(proposal) {
     section.append(el('p', '将在当前授权的文件夹中创建这个目录。'));
     return section;
   }
+  if(tool==='local_office_edit') {
+    const names={docx:'Word',xlsx:'Excel',pptx:'PowerPoint'};
+    section.append(el('p',names[proposal.format]+' · 以下为本次修改的具体位置和内容，其他部件保留。'));
+    section.append(el('p','文字长度变化可能影响换行或文本框容纳，写回后请用 Office/WPS 核对排版。','subtle'));
+    if(proposal.format==='xlsx')section.append(el('p','单元格样式保留；公式由 Excel/WPS 打开时重新计算。','subtle'));
+    const types={text:'文字',number:'数字',boolean:'布尔值',formula:'公式',blank:'空白'};
+    for(const change of proposal.changes) {
+      section.append(el('h2',change.location));
+      if(proposal.format==='xlsx')section.append(el('p',types[change.beforeType]+' → '+types[change.afterType],'subtle'));
+      section.append(patchView(compareLines(change.before+'\n',change.after+'\n')));
+    }
+    return section;
+  }
   const full = el('pre', after);
   full.tabIndex = 0;
   if (tool === 'local_create_file') {
@@ -300,10 +313,10 @@ export function render(state, actions) {
       if (state.paused) footer.append(button('resume', '恢复本地模式', actions.resume, 'primary'));
       break;
     case 'approval': {
-      const titles = { local_edit: '审核文件修改', local_create_file: '审核新建文件', local_create_directory: '审核新建文件夹' };
+      const titles = { local_edit: '审核文件修改', local_office_edit:'审核办公文件修改', local_create_file: '审核新建文件', local_create_directory: '审核新建文件夹' };
       content.append(heading(titles[proposal.tool], '当前授权 · ' + name), review(proposal));
       footer.append(button('reject', '拒绝', actions.reject),
-        button('approve', proposal.tool === 'local_edit' ? '批准并写入' : '批准并创建', actions.approve, 'primary'));
+        button('approve', ['local_edit','local_office_edit'].includes(proposal.tool) ? '批准并写入' : '批准并创建', actions.approve, 'primary'));
       break;
     }
     case 'manual':

@@ -57,8 +57,8 @@ async function setup(t, html = fixture, pageUrl = url) {
     await button(popup, 'pick-file').waitFor();
     return popup;
   }
-  async function grant(popup, kind, name = 'welcome.js') {
-    await popup.evaluate(async name => {
+  async function grant(popup, kind, name = 'welcome.js', binary) {
+    await popup.evaluate(async ({name,binary}) => {
       window.folder = await (await navigator.storage.getDirectory()).getDirectoryHandle('sample', {create:true});
       window.file = await folder.getFileHandle(name, {create:true});
       window.write = async text => {
@@ -66,10 +66,10 @@ async function setup(t, html = fixture, pageUrl = url) {
         await out.write(text);
         await out.close();
       };
-      await write('hello world\n');
+      await write(binary?Uint8Array.from(atob(binary),c=>c.charCodeAt(0)):'hello world\n');
       window.showDirectoryPicker = async () => folder;
       window.showOpenFilePicker = async () => [file];
-    }, name);
+    }, {name,binary});
     await button(popup, 'pick-' + kind).click();
     await button(popup, 'confirm').click();
   }
@@ -438,5 +438,39 @@ test(`ChatGPT 临时会话未正式绑定时不执行文件工具，离开至 ${
   assert.equal(await button(popup,'approve').count(),0);
   assert.equal((await sent()).length,1,'leaving the provisional session must not return file data');
   assert.equal(await read(popup),'hello world\n');
+});
+}
+
+for(const filename of ['word-demo.docx','sheet-demo.xlsx','slides-demo.pptx']) {
+test(`办公文件自动对话与审批界面：${filename}`,async t=>{
+  const original=fs.readFileSync(path.join(__dirname,'../harness-local/sample/office',filename)).toString('base64');
+  const {page,open,grant,waitSent,reply,button,sent}=await setup(t);
+  const popup=await open('读取我本地的这个办公文件',true);
+  await grant(popup,'file',filename,original);
+  const req=requests(await waitSent(1));
+  const currentBytes=()=>popup.evaluate(async()=>btoa(String.fromCharCode(...new Uint8Array(await (await file.getFile()).arrayBuffer()))));
+  await reply(req('local_office_read',{path:filename}));
+  const snapshot=JSON.parse(await waitSent(2)).result;
+  const unit=snapshot.items.find(i=>filename.endsWith('.xlsx')?i.id==='sheet1/B2':i.text==='欢迎使用本地工作区');
+  assert.ok(unit);
+  const edit=text=>req('local_office_edit',{path:filename,version:snapshot.version,edits:[{id:unit.id,old:unit.text,new:text,type:unit.type}]});
+  await reply(edit(unit.type==='number'?'21':'拒绝的内容'));
+  await popup.getByRole('heading',{name:'审核办公文件修改',exact:true}).waitFor();
+  assert.equal(await button(popup,'approve').innerText(),'批准并写入');
+  assert.equal(await currentBytes(),original,'must not write before approval');
+  assert.equal(await popup.getByText(unit.location,{exact:true}).count(),1);
+  await button(popup,'reject').click();
+  assert.equal(JSON.parse(await waitSent(3)).result.rejected,true);
+  assert.equal(await currentBytes(),original,'rejection preserves original bytes');
+  const expected=unit.type==='number'?'22':'办公界面修改成功';
+  await reply(edit(expected));
+  await button(popup,'approve').click();
+  assert.equal(JSON.parse(await waitSent(4)).result.written,true);
+  assert.notEqual(await currentBytes(),original);
+  await reply(req('local_office_read',{path:filename}));
+  assert.equal(JSON.parse(await waitSent(5)).result.items.find(i=>i.id===unit.id).text,expected);
+  await reply('办公文件修改已完成。');
+  await page.waitForTimeout(750);
+  assert.equal((await sent()).length,5);
 });
 }

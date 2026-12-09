@@ -9,7 +9,8 @@ const port = chrome.tabs.connect(Number(params.get('tab')), {
 });
 const labels = {
   local_read:'读取', local_search:'搜索', local_list:'查看目录', local_edit:'修改',
-  local_create_file:'新建文件', local_create_directory:'新建文件夹'
+  local_create_file:'新建文件', local_create_directory:'新建文件夹',
+  local_office_read:'读取办公文件', local_office_edit:'修改办公文件'
 };
 let selected, root, task, pending, draft = '', screen, transfer = '', manual = false;
 let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
@@ -166,7 +167,7 @@ async function receive(raw, fromManual = false) {
       status('busy');
       show('connected');
       send({type:'send', task:active.id, text:transfer, summary:summary + ' · ' + detail});
-      if (req.tool.startsWith('local_create') || req.tool === 'local_edit') minimize();
+      if (req.tool.startsWith('local_create') || ['local_edit','local_office_edit'].includes(req.tool)) minimize();
     }
   } catch (e) {
     if (active !== task) return;
