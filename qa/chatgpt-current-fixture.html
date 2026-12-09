@@ -41,6 +41,11 @@ window.add=(role,text,streaming=false)=>{
     const bubble=document.createElement('div');
     bubble.dataset.userMessageBubble='true';
     bubble.textContent=text;
+    if(text.length>180){
+      const toggle=document.createElement('button');toggle.type='button';toggle.dataset.markdownCopy='exclude';toggle.dataset.threadFindSkip='true';toggle.setAttribute('aria-expanded','false');toggle.textContent='显示更多';
+      toggle.onclick=()=>{toggle.setAttribute('aria-expanded',toggle.getAttribute('aria-expanded')==='false'?'true':'false');toggle.textContent=toggle.getAttribute('aria-expanded')==='true'?'显示更少':'显示更多';};
+      bubble.append(toggle);
+    }
     user.append(bubble);
     turn.append(heading,user);
     flow.append(turn);

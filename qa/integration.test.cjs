@@ -328,6 +328,7 @@ test('预连接目录后自动发送失败，手动发送协议仍可粘贴 JSON
   await popup.waitForFunction(() => document.querySelector('#transfer')?.value.startsWith('{'));
   const result = await popup.locator('#transfer').inputValue();
   assert.equal(JSON.parse(result).result.entries[0].path,'welcome.js');
+  assert.match(await popup.locator('.message').innerText(),/无法确认消息是否送达/);
   await input.fill(result);
   await page.locator('[data-send]').click();
   assert.equal(await waitSent(2), result);
@@ -448,7 +449,10 @@ test(`ChatGPT 临时会话未正式绑定时不执行文件工具，离开至 ${
 for(const filename of ['word-demo.docx','sheet-demo.xlsx','slides-demo.pptx']) {
 test(`办公文件自动对话与审批界面：${filename}`,async t=>{
   const original=fs.readFileSync(path.join(__dirname,'../harness-local/sample/office',filename)).toString('base64');
-  const {page,open,grant,waitSent,reply,button,sent}=await setup(t);
+  const current=filename==='word-demo.docx';
+  const {page,open,grant,waitSent,reply,button,sent}=await setup(t,
+    current?fs.readFileSync(path.join(__dirname,'chatgpt-current-fixture.html'),'utf8'):fixture,
+    current?'https://chatgpt.com/c/office-test':url);
   const popup=await open('读取我本地的这个办公文件',true);
   await grant(popup,'file',filename,original);
   const req=requests(await waitSent(1));

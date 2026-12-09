@@ -242,7 +242,11 @@
   function matchesText(node, text) {
     const content = body(node);
     if (!content) return false;
-    const values = [content.textContent, content.innerText];
+    // ChatGPT mounts its Show more/less control inside the user bubble.
+    // Compare the actual prompt, including CSS-clamped text, without UI labels.
+    const clean = content.cloneNode(true);
+    for (const control of clean.querySelectorAll('button,[data-markdown-copy="exclude"],[data-thread-find-skip]')) control.remove();
+    const values = [clean.textContent, editorText(clean), content.innerText];
     if (values.some(value => value?.trim() === text.trim())) return true;
     // Rich editors may render protocol paragraphs with extra blank lines.
     // JSON-escaped file contents remain unchanged by this display normalization.

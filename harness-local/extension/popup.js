@@ -14,7 +14,7 @@ const labels = {
 };
 let selected, root, task, pending, draft = '', screen, transfer = '', manual = false;
 let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
-let diagnostics = {}, site = 'AI 网页';
+let diagnostics = {}, site = 'AI 网页', manualReason = '';
 const checks = new Map();
 const side = params.get('surface') === 'side';
 async function returnToChat() {
@@ -56,6 +56,7 @@ function invalidate() {
   task = null;
   transfer = '';
   manual = false;
+  manualReason = '';
   paused = false;
   reviewing = false;
   if (pending) pending.reject(fatal('审批已失效。'));
@@ -131,6 +132,7 @@ async function decide(yes) {
 function takeover(reason, requestDraft = document.getElementById('request')?.value) {
   paused = false;
   manual = true;
+  manualReason = reason;
   status('manual', '手动接管');
   if (!pending) show('manual', reason, {busy:task?.running, requestDraft});
   focus(true);
@@ -169,7 +171,7 @@ async function receive(raw, fromManual = false) {
     transfer = active.result(req, result, error);
     if (manual) {
       status('manual');
-      show('manual', detail);
+      show('manual', [manualReason,detail].filter(Boolean).join('\n'));
     } else {
       status('busy');
       show('connected');
