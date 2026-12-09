@@ -337,6 +337,7 @@ export function render(state, actions) {
   if (screen === 'pick' || screen === 'disconnected') {
     const info = el('details');
     info.append(el('summary', '兼容性检查'));
+    info.append(el('p', '网页状态为建立连接时的快照。空输入框可能只显示语音按钮，新对话首次发送后才会生成会话标识。', 'subtle'));
     const checks = [
       ['扩展版本', chrome.runtime.getManifest().version],
       ['浏览器内核', navigator.userAgent.match(/(?:Chrome|Chromium)\/([\d.]+)/)?.[1] || '未识别'],

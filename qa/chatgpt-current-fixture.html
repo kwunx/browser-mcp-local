@@ -1,0 +1,80 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ChatGPT current DOM fixture</title>
+<style>
+body{font:14px system-ui;margin:20px}main{white-space:pre-wrap;padding-bottom:180px}
+form{position:fixed;bottom:20px;width:650px;border:1px solid #ddd;padding:12px}
+[contenteditable]{min-height:60px;white-space:pre-wrap}button{padding:7px}
+</style>
+<!-- UI markers observed in the user's Chrome. No conversation or project data. -->
+<main><section role="region" aria-label="对话"></section></main>
+<form data-chatgpt-composer>
+  <fieldset><div data-composer-body><div data-composer-footer-responsive>
+    <div><div><div data-composer-input><div role="presentation">
+      <div contenteditable="true" class="ProseMirror" role="textbox" aria-label="询问 ChatGPT" data-composer-markdown><p><br></p></div>
+    </div></div></div></div>
+    <button type="button" aria-label="听写">麦克风</button>
+    <span data-primary-action><button type="button" aria-label="开始语音">语音</button></span>
+  </div></div></fieldset>
+</form>
+<script>
+window.sent=[];
+let index=0;
+const input=document.querySelector('[contenteditable]');
+const primary=document.querySelector('[data-primary-action]');
+window.updateAction=()=>{
+  primary.innerHTML=input.innerText.trim()
+    ? '<button type="submit" aria-label="发送">↑</button>'
+    : '<button type="button" aria-label="开始语音">语音</button>';
+};
+input.addEventListener('input',()=>setTimeout(updateAction,120));
+window.add=(role,text,streaming=false)=>{
+  const flow=document.querySelector('[role=region]');
+  let turn=flow.lastElementChild;
+  if(role==='user'){
+    turn=document.createElement('div');
+    turn.dataset.talvtTurnState='pending';
+    const heading=document.createElement('h4');
+    heading.dataset.conversationRole='user';
+    heading.textContent='你说：';
+    const user=document.createElement('div');
+    const bubble=document.createElement('div');
+    bubble.dataset.userMessageBubble='true';
+    bubble.textContent=text;
+    user.append(bubble);
+    turn.append(heading,user);
+    flow.append(turn);
+    // Submission echo is not an accepted prompt yet. Its duplicate must not run tools.
+    const echo=user.cloneNode(true);
+    echo.setAttribute('aria-hidden','true');
+    turn.prepend(echo);
+    setTimeout(()=>user.dataset.acceptedPromptId='prompt-'+index++,50);
+    return user;
+  }
+  turn.dataset.talvtTurnState=streaming?'streaming':'complete';
+  const reasoning=document.createElement('div');
+  reasoning.innerHTML='<h4 data-conversation-role="assistant">思考</h4>';
+  reasoning.append(document.createTextNode(text));
+  const reply=document.createElement('div');
+  reply.dataset.chatgptAssistantResponse='';
+  reply.dataset.finalResponse='';
+  reply.innerHTML='<h4 data-conversation-role="assistant">ChatGPT 说：</h4><div data-response-body><p></p></div>';
+  reply.querySelector('p').textContent=text;
+  turn.append(reasoning,reply);
+  return reply;
+};
+window.finishReply=()=>document.querySelector('[role=region]').lastElementChild.dataset.talvtTurnState='complete';
+document.querySelector('form').onsubmit=event=>{
+  event.preventDefault();
+  const text=input.innerText;
+  if(!text.trim())return;
+  if(location.pathname==='/'){
+    setTimeout(()=>history.pushState({},'','/c/local-chatgpt%3A11111111-2222-3333-4444-555555555555'),150);
+    setTimeout(()=>history.pushState({},'','/c/chatgpt-test-one'),3500);
+  }
+  sent.push(text);
+  add('user',text);
+  input.innerHTML='<p><br></p>';
+  updateAction();
+};
+</script>

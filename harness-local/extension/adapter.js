@@ -15,9 +15,11 @@
   const roles = ['data-message-author-role', 'data-message-role', 'data-role'];
   const nativeUser = '[data-chat-flow-kind="user"],[data-chat-flow-kind="steering"]';
   const nativeAssistant = '[data-chat-flow-kind="assistant-step"]:not([data-chat-group-part="reasoning"])';
+  const chatgptUser = '[data-accepted-prompt-id]';
+  const chatgptAssistant = '[data-chatgpt-assistant-response]';
   const messages = [...roles.flatMap(attr => ['user', 'assistant'].map(role => '[' + attr + '="' + role + '"]')),
-    nativeUser, nativeAssistant].join(',');
-  const generating = '[data-stop-generating],button[aria-label="停止生成"],button[aria-label="Stop generating"],[data-testid="stop-button"],[data-composer-card] button[aria-label="停止"],[data-composer-card] button[aria-label="Stop"]';
+    nativeUser, nativeAssistant, chatgptUser, chatgptAssistant].join(',');
+  const generating = '[data-stop-generating],button[aria-label="停止生成"],button[aria-label="Stop generating"],[data-testid="stop-button"],[data-composer-card] button[aria-label="停止"],[data-composer-card] button[aria-label="Stop"],form[data-chatgpt-composer] button[aria-label="停止"],form[data-chatgpt-composer] button[aria-label="Stop"]';
   const folded = new WeakMap();
   const sessionAnchors = new WeakMap();
   let nextSession = 0;
@@ -142,6 +144,16 @@
     return sessionAnchors.get(anchor);
   }
 
+  function pendingSession() {
+    // The official ChatGPT UI creates this provisional URL before the server
+    // assigns a conversation ID. It must never count as a bound file session.
+    const url = new URL(location.href);
+    if (url.protocol !== 'https:' || !['chatgpt.com', 'chat.openai.com'].includes(url.hostname)) return null;
+    try {
+      return decodeURIComponent(url.pathname).match(/^\/c\/(local-chatgpt:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i)?.[1] || null;
+    } catch { return null; }
+  }
+
   function intent(text) {
     const message = text.trim();
     const object = /文件|目录|项目|工程|代码|源码|文档|脚本|仓库|工作区|配置|文件夹|[\w-]+\.\w+\b/i;
@@ -203,12 +215,17 @@
 
   function author(node) {
     const generic = roles.map(attr => node.getAttribute(attr)).find(Boolean);
-    const native = node.matches(nativeUser) ? 'user' : node.matches(nativeAssistant) ? 'assistant' : undefined;
+    const native = node.matches(nativeUser + ',' + chatgptUser) ? 'user' :
+      node.matches(nativeAssistant + ',' + chatgptAssistant) ? 'assistant' : undefined;
     if (generic && native && generic !== native) return;
     return generic || native;
   }
 
   function body(node) {
+    if (node.matches(chatgptUser + ',' + chatgptAssistant)) {
+      const content = node.querySelectorAll(node.matches(chatgptUser) ? '[data-user-message-bubble]' : '[data-response-body]');
+      return content.length === 1 ? content[0] : null;
+    }
     if (node.matches(nativeUser)) return node.querySelector('[data-message-bubble]');
     if (node.matches(nativeAssistant)) {
       // Match settled response Markdown only. Reasoning is wrapped one level deeper.
@@ -240,7 +257,7 @@
   async function send(text, expectedDraft, valid, beforeClick) {
     if (transmitting) throw Error('已有消息正在发送。');
     const input = composer();
-    if (!input || !sender(input)) throw Error('无法确认输入框或发送按钮，请手动接管。');
+    if (!input) throw Error('无法确认输入框，请手动接管。');
     function check(expected) {
       if (!valid() || input !== composer() || busy()) throw Error('会话或编辑器状态发生变化，已暂停。');
       if (composing || input.matches(':disabled,[readonly]') ||
@@ -261,7 +278,15 @@
         await delay(70);
       }
       check(text);
-      const button = sender(input);
+      // ChatGPT replaces its voice button with Send only after the draft renders.
+      const readyBy = Date.now() + 1500;
+      let button;
+      do {
+        check(text);
+        button = sender(input);
+        if (button && !button.matches(':disabled,[aria-disabled="true"]')) break;
+        await delay(50);
+      } while (Date.now() < readyBy);
       if (!button || button.matches(':disabled,[aria-disabled="true"]')) {
         throw Error('发送按钮不可用，请检查输入框并手动接管。');
       }
@@ -270,7 +295,8 @@
       submitted = true;
       dispatching = true;
       try { button.click(); } finally { dispatching = false; }
-      const deadline = Date.now() + 7000;
+      const chatgpt = ['chatgpt.com','chat.openai.com'].includes(location.hostname);
+      const deadline = Date.now() + (chatgpt ? 30000 : 7000);
       do {
         if (!valid()) throw Error('连接已变化，请核对发送结果。');
         const thread = timeline();
@@ -293,6 +319,11 @@
   function complete(node) {
     const partial = '[data-streaming="true"],[data-is-streaming="true"],[aria-busy="true"],[data-status="streaming"]';
     if (busy() || node.matches(partial) || node.querySelector(partial)) return false;
+    if (node.matches(chatgptAssistant)) {
+      const turn = node.closest('[data-talvt-turn-state]');
+      return node.hasAttribute('data-final-response') && !!body(node) &&
+        turn?.getAttribute('data-talvt-turn-state') === 'complete' && !turn.querySelector(partial);
+    }
     if (node.matches(nativeAssistant)) return !!body(node);
     const turn = node.closest('article[data-testid^="conversation-turn-"]');
     if (turn && !turn.matches(partial) && !turn.querySelector(partial) && body(node)) {
@@ -376,5 +407,5 @@
     return details;
   }
 
-  globalThis.HarnessAdapter = { composer, read, session, onSend, send, watchReply, fold, intent, diagnostics };
+  globalThis.HarnessAdapter = { composer, read, session, pendingSession, onSend, send, watchReply, fold, intent, diagnostics };
 })();

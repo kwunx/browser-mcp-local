@@ -44,7 +44,7 @@ async function setup(t, html = fixture, pageUrl = url) {
   await context.route(pageUrl, route => route.fulfill({body:html,contentType:'text/html'}));
   const page = await context.newPage();
   await page.goto(pageUrl);
-  const input = page.locator('textarea,[data-composer-input][contenteditable],#prompt-textarea[contenteditable]');
+  const input = page.locator('textarea,[data-composer-input][contenteditable],[data-composer-input] [contenteditable],#prompt-textarea[contenteditable]');
   const sent = () => page.evaluate(() => window.sent);
   const button = (popup, action) => popup.locator('[data-action="' + action + '"]');
   async function open(text, click = false) {
@@ -384,13 +384,15 @@ test(`Harness 上游结构自动闭环（${withTabs ? '多视图标签栏' : '�
   assert.equal(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length,1);
 });
 }
-test('ChatGPT 官方域名新对话自动授权、工具循环、审批及切换会话', async t => {
-  const html=fs.readFileSync(path.join(__dirname,'chatgpt-fixture.html'),'utf8');
+for (const layout of ['chatgpt-fixture.html','chatgpt-current-fixture.html']) {
+test(`ChatGPT 官方域名新对话自动授权、工具循环、审批及切换会话（${layout}）`, async t => {
+  const html=fs.readFileSync(path.join(__dirname,layout),'utf8');
   const {context,page,input,open,grant,waitSent,reply,button,read,sent}=await setup(t,html,'https://chatgpt.com/');
   const popup=await open('读取我本地文件夹的文件',true);
   assert.ok((await popup.locator('.note').innerText()).includes('ChatGPT'));
   await grant(popup,'directory');
   const req=requests(await waitSent(1));
+  await page.waitForURL('**/c/chatgpt-test-one');
   assert.ok(page.url().includes('/c/chatgpt-test-one'));
   await reply(req('local_list',{path:'.'}),true);
   await page.waitForTimeout(650);
@@ -407,7 +409,7 @@ test('ChatGPT 官方域名新对话自动授权、工具循环、审批及切换
   await page.waitForTimeout(1000);
   assert.equal(await popup.locator('#request').count(),0);
   await input.fill('继续读取本地文件');
-  await page.getByRole('button',{name:'Send prompt',exact:true}).click();
+  await page.getByRole('button',{name:layout === 'chatgpt-fixture.html' ? 'Send prompt' : '发送',exact:true}).click();
   const next=requests(await waitSent(5));
   await reply(next('local_read',{path:'welcome.js'}));
   const current=JSON.parse(await waitSent(6)).result;
@@ -418,3 +420,23 @@ test('ChatGPT 官方域名新对话自动授权、工具循环、审批及切换
   assert.equal(await button(popup,'approve').count(),0);
   assert.equal(context.pages().filter(p=>p.url().startsWith('chrome-extension://')).length,1);
 });
+}
+
+for (const destination of ['/', '/c/local-chatgpt%3Aaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee']) {
+test(`ChatGPT 临时会话未正式绑定时不执行文件工具，离开至 ${destination} 即断开`, async t => {
+  const html=fs.readFileSync(path.join(__dirname,'chatgpt-current-fixture.html'),'utf8');
+  const {page,open,grant,waitSent,reply,button,sent,read}=await setup(t,html,'https://chatgpt.com/');
+  const popup=await open('读取本地文件夹里的文件',true);
+  await grant(popup,'directory');
+  const req=requests(await waitSent(1));
+  await page.waitForURL('**/c/local-chatgpt*');
+  await reply(req('local_read',{path:'welcome.js'}));
+  await page.waitForTimeout(750);
+  assert.equal((await sent()).length,1,'no file result before formal conversation binding');
+  await page.evaluate(path=>history.pushState({},'',path),destination);
+  await button(popup,'return-harness').waitFor();
+  assert.equal(await button(popup,'approve').count(),0);
+  assert.equal((await sent()).length,1,'leaving the provisional session must not return file data');
+  assert.equal(await read(popup),'hello world\n');
+});
+}

@@ -121,6 +121,15 @@
       binding.href = location.href;
       return true;
     }
+    if (binding.firstSend) {
+      const pending = adapter.pendingSession();
+      if (pending) {
+        if (binding.pendingSession && binding.pendingSession !== pending) return false;
+        binding.pendingSession = pending;
+        return true;
+      }
+      if (binding.pendingSession) return false;
+    }
     return !id && binding.href === location.href;
   }
   function check() {
@@ -195,7 +204,9 @@
         binding.firstSend = initial && !binding.session;
       });
       if (binding.firstSend) {
-        const deadline = Date.now() + 2200;
+        // ChatGPT can acknowledge a prompt before assigning its /c/ URL.
+        // Do not start reading files until the formal session has been bound.
+        const deadline = Date.now() + 30000;
         while (active() && !binding.session && Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 100));
         }
