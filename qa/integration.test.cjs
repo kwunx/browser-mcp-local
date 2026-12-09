@@ -34,6 +34,10 @@ async function setup(t, html = fixture, pageUrl = url) {
   fs.cpSync(path.resolve(__dirname, '../harness-local/extension'), dir, {recursive:true});
   const manifest = require(path.join(dir, 'manifest.json'));
   manifest.content_scripts[0].matches = [url, url + '*', ...manifest.content_scripts[0].matches.filter(pattern => pattern.startsWith('https://'))];
+  // Headless Chrome does not render native browser side panels. Exercise the
+  // same owner in its ordinary-tab fallback; worker routing has separate tests.
+  manifest.permissions = [];
+  delete manifest.side_panel;
   fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest));
   const {context, id, close} = await launch(dir);
   t.after(close);
@@ -474,3 +478,17 @@ test(`办公文件自动对话与审批界面：${filename}`,async t=>{
   assert.equal((await sent()).length,5);
 });
 }
+
+test('同一轮分段说明与工具 JSON 自动处理，无手动回填',async t=>{
+  const {page,open,grant,waitSent,reply,button}=await setup(t);
+  const owner=await open('读取本地文件',true);
+  await grant(owner,'file');
+  const req=requests(await waitSent(1));
+  await page.evaluate(()=>add('assistant','我会读取你授权的文件。'));
+  await reply('```json\n'+JSON.stringify(req('local_read',{path:'welcome.js'}))+'\n```\n随后给出结果。');
+  assert.equal(JSON.parse(await waitSent(2)).result.text,'hello world\n');
+  await reply('文件内容为 hello world。');
+  await page.waitForTimeout(750);
+  assert.equal(await button(owner,'manual').count(),0);
+  assert.equal(await owner.locator('#request').count(),0);
+});

@@ -98,7 +98,7 @@
   function post(message) {
     if (!link?.port) return;
     try { link.port.postMessage(message); }
-    catch { end('窗口已失联，请重新连接。'); }
+    catch { end('工作区已失联，请重新连接。'); }
   }
   function end(reason, allowPlain = false) {
     const old = link;
@@ -223,7 +223,7 @@
       }
       binding.unwatch = adapter.watchReply((raw, element) => {
         if (!active()) return;
-        binding.lastReply = element;
+        binding.lastReply = Array.isArray(element) ? element : [element];
         post({type:'reply', task:msg.task, raw});
       }, e => { if (active()) manual(e.message); }, user);
     } catch (e) {
@@ -251,7 +251,7 @@
     clearTimeout(binding.timer);
     binding.port = port;
     port.onDisconnect.addListener(() => {
-      if (link === binding) end(state === 'opening' ? '已取消授权，草稿已保留。' : '本地窗口已关闭。', state === 'opening');
+      if (link === binding) end(state === 'opening' ? '已取消授权，草稿已保留。' : '本地工作区已关闭。', state === 'opening');
     });
     port.onMessage.addListener(msg => {
       if (!valid(binding)) return check();
@@ -266,7 +266,7 @@
         case 'fold':
           if (binding.lastReply) {
             binding.steps++;
-            binding.group = adapter.fold(binding.lastReply, '正在' + msg.summary, binding.group);
+            for (const element of binding.lastReply) binding.group = adapter.fold(element, '正在' + msg.summary, binding.group);
           }
           binding.lastReply = null;
           break;

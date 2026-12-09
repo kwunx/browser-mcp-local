@@ -36,12 +36,12 @@ test('prompts identify the task and grant, preserve the question and avoid local
   assert.doesNotMatch(file.prompt, /local_list|local_create/);
 });
 
-test('accept one complete request per reply, never prose, partial JSON or mixed tool blocks', async () => {
+test('accept one complete request per reply, reject partial JSON and mixed tool blocks', async () => {
   const task = start();
   const raw = JSON.stringify(request(task));
   assert.equal(await task.parse('已完成检查，无需修改。'), null);
   assert.equal(await task.parse('{"example":"非工具 JSON"}'), null);
-  for (const text of [null, raw.slice(0, -2), raw + '\n' + raw, '[' + raw + ']', '请执行：' + raw]) {
+  for (const text of [null, raw.slice(0, -2), raw + '\n' + raw, '[' + raw + ']']) {
     await assert.rejects(task.parse(text));
   }
   await assert.rejects(task.parse('中'.repeat(1024 * 1024 + 1)), /过长/);
@@ -132,4 +132,14 @@ test('office prompts and strict schemas cover sections, typed cells and exact un
   const read=await send(task,{requestId:'section',tool:'local_office_read',args:{path:'示例.xlsx',section:'sheet1',offset:0,limit:20,sectionOffset:0}});
   assert.equal(read.tool,'local_office_read');
   await assert.rejects(send(task,{requestId:'bad',tool:'local_office_read',args:{path:'示例.xlsx',sectionOffset:-1}}));
+});
+
+test('extract one explained tool object, but reject ambiguous blocks and stale tasks', async()=>{
+  for(const wrap of [raw=>'我将读取文件：'+raw+'然后分析。',raw=>'说明\n```json\n'+raw+'\n```\n等待结果。']) {
+    const task=start();assert.deepEqual(await task.parse(wrap(JSON.stringify(request(task)))),request(task));
+  }
+  const task=start(),raw=JSON.stringify(request(task));
+  assert.equal(await task.parse('示例一\n```json\n{"a":1}\n```\n示例二\n```json\n{"b":2}\n```'),null);
+  await assert.rejects(task.parse('```json\n'+raw+'\n```\n```json\n'+raw+'\n```'));
+  await assert.rejects(task.parse('说明\n```json\n'+JSON.stringify(request(start()))+'\n```'));
 });

@@ -183,3 +183,17 @@ test('Harness 对话框、授权触发和回复识别', async t => {
     await assert.rejects(page.evaluate(() => HarnessAdapter.send('不发送', HarnessAdapter.read(), () => true)), /发送按钮/);
   });
 });
+
+test('同一回复容器的多个分段折叠后可以完整展开',async t=>{
+  const {context,close}=await launch(path.join(__dirname,'runtime-sample'));t.after(close);
+  const page=await context.newPage();await page.goto('about:blank');
+  await page.setContent('<article data-testid="conversation-turn-test"><div data-message-author-role="assistant">说明</div><div data-message-author-role="assistant">JSON</div></article>');
+  await page.addScriptTag({path:path.resolve(__dirname,'../harness-local/extension/adapter.js')});
+  await page.evaluate(()=>{
+    let group;for(const node of document.querySelectorAll('[data-message-author-role]'))group=HarnessAdapter.fold(node,'执行记录',group);
+    document.querySelector('details').open=true;
+  });
+  await page.waitForTimeout(80);
+  assert.equal(await page.locator('details').count(),1);
+  assert.notEqual(await page.locator('article').evaluate(node=>node.style.display),'none');
+});

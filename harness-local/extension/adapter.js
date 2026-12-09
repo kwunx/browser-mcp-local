@@ -362,15 +362,15 @@
       const anchor = thread.indexOf(userMessage);
       if (anchor < 0) return fail('原问题已离开当前对话，请重新连接。');
       const next = thread.slice(anchor + 1);
-      if (next.length > 1 || (next.length && author(next[0]) !== 'assistant')) {
+      if (next.some(node => author(node) !== 'assistant')) {
         return fail('对话出现额外消息，已暂停本地操作。');
       }
-      const reply = next[0];
-      if (!reply || !complete(reply)) {
+      const reply = next.at(-1);
+      if (!reply || next.some(node => !complete(node))) {
         candidate = null;
         return;
       }
-      const text = rawText(reply);
+      const text = next.map(rawText).join('\n\n');
       if (!text) return;
       if (candidate !== reply || lastText !== text) {
         candidate = reply;
@@ -378,7 +378,7 @@
         since = Date.now();
       } else if (Date.now() - since >= 450) {
         stop();
-        onReply(text, reply);
+        onReply(text, next);
       }
     }
     check();
@@ -388,6 +388,7 @@
   function fold(element, label, group) {
     if (!element?.isConnected || folded.has(element)) return group;
     const target = element.closest('article[data-testid^="conversation-turn-"]') || element;
+    if (folded.has(target)) { folded.set(element,folded.get(target)); return folded.get(target); }
     let details = group;
     if (!details?.isConnected) {
       details = document.createElement('details');
@@ -403,6 +404,7 @@
     const sync = () => { target.style.display = details.open ? display : 'none'; };
     details.addEventListener('toggle', sync);
     folded.set(element, details);
+    folded.set(target, details);
     sync();
     return details;
   }

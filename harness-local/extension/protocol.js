@@ -80,7 +80,21 @@ export class Task {
 
   async parse(raw) {
     if (typeof raw !== 'string' || encoder.encode(raw).length > 3 * 1024 * 1024) throw Error('回复内容无效或过长。');
-    const clean = raw.trim().replace(/^\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}$/i, '$1');
+    let clean = raw.trim();
+    if (!/["'](?:taskId|requestId)["']\s*:|["']tool["']\s*:\s*["']local_/i.test(clean)) return null;
+    // The model may surround a single tool request with a short explanation.
+    // Extract only one object, then apply the same strict task/schema checks.
+    const fences = [...clean.matchAll(/\x60{3}(?:json)?[ \t]*\n([\s\S]*?)\x60{3}/gi)];
+    if (fences.length === 1) {
+      const outside = clean.slice(0,fences[0].index) + clean.slice(fences[0].index+fences[0][0].length);
+      if (/[{}\[\]]|\x60{3}/.test(outside)) throw Error('回复包含多个或歧义的工具内容，已停止执行。');
+      clean = fences[0][1].trim();
+    } else if (fences.length > 1) throw Error('每轮只能返回一个工具请求。');
+    else if (!clean.startsWith('{') && !clean.startsWith('[') && clean.includes('{')) {
+      const start=clean.indexOf('{'), end=clean.lastIndexOf('}');
+      const outside=clean.slice(0,start)+clean.slice(end+1);
+      if (end>=start && !/[{}\[\]]/.test(outside)) clean=clean.slice(start,end+1);
+    }
     if (!/["'](?:taskId|requestId)["']\s*:|["']tool["']\s*:\s*["']local_/i.test(clean)) return null;
     let request;
     try { request = JSON.parse(clean); }
