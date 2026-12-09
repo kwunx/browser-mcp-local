@@ -12,9 +12,9 @@ async function launch(folder) {
   const version = executablePath ? require('node:child_process').execFileSync(executablePath, ['--version'], {encoding:'utf8', timeout:5000}) : '';
   const major = Number(version.match(/(?:Chromium|Chrome(?: for Testing)?)\s+(\d+)/)?.[1]);
   const headless = major && major <= 108 ? '--headless=chrome' : '--headless=new';
-  const loadArgs = executablePath ? [headless, '--load-extension=' + extension, '--disable-extensions-except=' + extension] : [];
+  const loadArgs = executablePath ? [...(process.env.HARNESS_HEADED === '1' ? [] : [headless]), '--load-extension=' + extension, '--disable-extensions-except=' + extension] : [];
   const context = await chromium.launchPersistentContext(profile, {
-    ...browser, headless:true, ignoreDefaultArgs:['--disable-extensions'],
+    ...browser, headless:process.env.HARNESS_HEADED !== '1', ignoreDefaultArgs:['--disable-extensions'],
     args:[...loadArgs,'--proxy-server=http://127.0.0.1:1','--enable-unsafe-extension-debugging','--disable-background-networking','--disable-sync','--no-first-run','--no-default-browser-check','--disable-component-update','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost'],
   });
   try {

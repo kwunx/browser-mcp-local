@@ -16,9 +16,14 @@ let selected, root, task, pending, draft = '', screen, transfer = '', manual = f
 let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
 let diagnostics = {}, site = 'AI 网页';
 const checks = new Map();
-const currentWindow = chrome.windows.WINDOW_ID_CURRENT;
+const side = params.get('surface') === 'side';
+async function returnToChat() {
+  const tab = await chrome.tabs.update(Number(params.get('tab')), {active:true});
+  await chrome.windows.update(tab.windowId, {focused:true});
+}
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (message?.type !== 'locate-workspace' || sender.id !== chrome.runtime.id || sender.tab) return;
+  if(message?.type==='activate-sidepanel' && sender.id===chrome.runtime.id && !sender.tab && closed && side) { location.replace('sidepanel.html'); return; }
+  if (closed || message?.type !== 'locate-workspace' || sender.id !== chrome.runtime.id || sender.tab) return;
   chrome.windows.getCurrent().then(
     window => respond({type:'workspace', windowId:window.id}),
     () => respond({type:'unavailable'})
@@ -38,15 +43,14 @@ function send(msg) {
 function status(state, notice = '') {
   send({type:'status', state, name:root?.name, task:task?.id || null, logs:logs.slice(-5), notice});
 }
-function focus(large = false) {
-  const width = Math.min(window.screen.availWidth || 490, large ? 760 : 490);
-  const height = Math.min(window.screen.availHeight || 540, large ? 680 : 540);
-  chrome.windows.update(currentWindow, {state:'normal', focused:true})
-    .then(() => chrome.windows.update(currentWindow, {width,height}))
-    .catch(() => {});
+function focus() {
+  // A visible side panel keeps its task and approvals in the current window.
+  if (side) return;
+  chrome.tabs.getCurrent().then(tab => tab && chrome.tabs.update(tab.id,{active:true})).catch(()=>{});
 }
 function minimize() {
-  chrome.windows.update(currentWindow, {state:'minimized'}).catch(() => {});
+  // Keep the owner alive; never minimize or resize the user's browser.
+  if (!side) returnToChat().catch(()=>{});
 }
 function invalidate() {
   task = null;
@@ -62,7 +66,10 @@ function finish(type) {
   send({type});
   invalidate();
   closed = true;
-  window.close();
+  if (side) {
+    show('disconnected', '本地工作区已断开，请在聊天页重新连接。');
+    location.replace('sidepanel.html#idle');
+  } else window.close();
 }
 
 function start(question, byHand = false) {
@@ -235,9 +242,9 @@ const actions = {
     try {
       const tab = await chrome.tabs.update(Number(params.get('tab')), {active:true});
       await chrome.windows.update(tab.windowId, {focused:true});
-      window.close();
+      if (!side) window.close();
     } catch {
-      show('disconnected', '原页面已经关闭，请关闭此窗口并重新打开 AI 网页。');
+      show('disconnected', '原页面已经关闭，请重新打开 AI 网页并连接。');
     }
   },
   back() {
@@ -266,7 +273,7 @@ port.onMessage.addListener(msg => {
       draft = msg.draft;
       composerKnown = msg.composerKnown;
       diagnostics = msg.diagnostics || {};
-      show('pick', composerKnown ? '' : '未识别到输入框，连接后可手动复制问题和结果。');
+      show('pick', !composerKnown ? '未识别到输入框，连接后可手动复制问题和结果。' : !side ? '当前浏览器未能启用原生侧栏，使用普通扩展标签页。选择后会返回聊天，审批时切回本页。' : '');
       break;
     case 'focus': focus(['approval','manual'].includes(screen)); break;
     case 'replace': chooseAgain(); break;

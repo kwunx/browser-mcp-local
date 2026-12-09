@@ -302,7 +302,7 @@ export function render(state, actions) {
       footer.append(choose, cancel, button('confirm', draft ? '确认并发送' : '确认连接', actions.confirm, 'primary'));
       break;
     case 'connected':
-      content.append(heading(state.paused ? '本地模式已暂停' : '已连接本地工作区', '回到 ' + site + ' 继续对话。关闭此窗口会断开连接。'),
+      content.append(heading(state.paused ? '本地模式已暂停' : '已连接本地工作区', '回到 ' + site + ' 继续对话。关闭侧栏或工作区标签页会断开连接。'),
         pathLabel(kind, name));
       if (logs?.length) {
         const entries = el('ol', undefined, 'logs');
