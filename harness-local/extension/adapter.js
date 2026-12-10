@@ -27,6 +27,7 @@
   let dispatching = false;
   let transmitting = false;
   let composing = false;
+  let sendTrace = [];
 
   function visible(node) {
     return node.getClientRects().length > 0 && getComputedStyle(node).visibility !== 'hidden';
@@ -92,9 +93,66 @@
     return {editor: !!input, sendButton: !!input && !!sender(input), session: !!session()};
   }
 
+  // This trace is safe to copy out of an intranet page: never retain text,
+  // attributes, URLs, session identifiers, error messages, or character samples.
+  function textStats(text) {
+    const stats = {length: text.length, LF: 0, CR: 0, NBSP: 0, spaces: 0,
+      invisible: 0, ZWSP: 0, ZWNJ: 0, ZWJ: 0, WJ: 0, BOM: 0};
+    const names = {10: 'LF', 13: 'CR', 32: 'spaces', 160: 'NBSP',
+      8203: 'ZWSP', 8204: 'ZWNJ', 8205: 'ZWJ', 8288: 'WJ', 65279: 'BOM'};
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i), name = names[code];
+      if (name) stats[name]++;
+      if (code === 8203 || code === 8204 || code === 8205 || code === 8288 || code === 65279) stats.invisible++;
+    }
+    return stats;
+  }
+
+  function difference(expected, actual) {
+    if (actual === expected) return 'exact';
+    if (actual.replace(/\r\n?|\n/g, '') === expected.replace(/\r\n?|\n/g, '')) return 'line-breaks';
+    if (actual.replace(/\u00a0/g, ' ') === expected.replace(/\u00a0/g, ' ')) return 'nbsp';
+    if (actual.replace(/[\u200b-\u200d\u2060\ufeff]/g, '') === expected.replace(/[\u200b-\u200d\u2060\ufeff]/g, '')) return 'zero-width';
+    if (actual.replace(/[ \t\r\n\u00a0]/g, '') === expected.replace(/[ \t\r\n\u00a0]/g, '')) return 'whitespace';
+    return 'text-changed';
+  }
+
+  function editorShape(input) {
+    const tags = new Set(['TEXTAREA', 'DIV', 'P', 'SPAN', 'BR', 'CODE', 'PRE', 'B', 'STRONG',
+      'EM', 'I', 'U', 'S', 'A', 'UL', 'OL', 'LI', 'BLOCKQUOTE']);
+    let remaining = 64;
+    function walk(node, depth) {
+      remaining--;
+      const tag = node.nodeType === Node.TEXT_NODE ? 'TEXT' : tags.has(node.nodeName) ? node.nodeName : 'OTHER';
+      const children = [];
+      if (depth < 4) for (const child of node.childNodes) {
+        if (remaining <= 0) break;
+        children.push(walk(child, depth + 1));
+      }
+      return {tag, children};
+    }
+    return input ? {...walk(input, 0), kind: input instanceof HTMLTextAreaElement ? 'textarea' :
+      input.matches('[data-lexical-editor="true"]') ? 'lexical' : 'contenteditable'} :
+      {kind: 'missing', tag: 'OTHER', children: []};
+  }
+
+  function traceSend(stage, status, category, input, expected, actual = input ? read(input) : '') {
+    const entry = {stage, status, category, expected: textStats(expected), actual: textStats(actual), shape: editorShape(input)};
+    if (JSON.stringify(sendTrace.at(-1)) !== JSON.stringify(entry)) sendTrace.push(entry);
+    if (sendTrace.length > 12) sendTrace.shift();
+  }
+
+  function diagnosticTrace() {
+    return JSON.parse(JSON.stringify(sendTrace));
+  }
+
   function editorText(node) {
     if (node.nodeType === Node.TEXT_NODE) return node.nodeValue;
-    if (node.nodeName === 'BR') return '\n';
+    if (node.nodeName === 'BR') {
+      // Lexical marks its caret-only trailing/empty placeholder separately
+      // from real LineBreakNodes. Never count that marker as message content.
+      return node.getAttribute('data-lexical-managed-linebreak') === 'true' ? '' : '\n';
+    }
     if (node.childNodes.length === 1 && node.firstChild.nodeName === 'BR') return '';
     return [...node.childNodes].map((child, index) => {
       const boundary = index && (child.matches?.('p,div') || child.previousSibling?.matches?.('p,div'));
@@ -204,7 +262,41 @@
     }
     const selection = getSelection();
     selection.selectAllChildren(input);
-    if (!document.execCommand('insertText', false, text)) throw Error('编辑器不支持自动填入，请手动接管。');
+    if (input.matches('[data-lexical-editor="true"]')) {
+      // Native multi-line insertText lets Chromium split DOM blocks outside
+      // Lexical's model; reconciliation can discard everything after line one.
+      // Let Lexical consume one controlled edit using the current DOM selection.
+      // This does not read or write the system clipboard or page internals.
+      const previous = read(input);
+      const event = new InputEvent('beforeinput', {
+        // Replacement avoids Lexical's insertText special case that treats
+        // exactly two LF characters as one paragraph command. Supplying data
+        // directly also keeps CR characters out of clipboard normalization.
+        bubbles: true, cancelable: true, inputType: 'insertReplacementText', data: text,
+      });
+      input.dispatchEvent(event);
+      if (event.defaultPrevented) return;
+      // An unhandled event has no browser default. Fall back only while the
+      // original editor and draft are intact; never repeat a handled edit.
+      if (!input.isConnected || input !== composer() || read(input) !== previous) {
+        throw Error('输入框内容已变化，已保留草稿。');
+      }
+    }
+    // Chromium rewrites edge/repeated spaces as NBSP under white-space:normal.
+    // Preserve the inserted characters instead of weakening the draft comparison.
+    const whiteSpace = input.style.getPropertyValue('white-space');
+    const priority = input.style.getPropertyPriority('white-space');
+    try {
+      input.style.setProperty('white-space', 'pre-wrap', 'important');
+      if (!document.execCommand('insertText', false, text)) throw Error('编辑器不支持自动填入，请手动接管。');
+    } finally {
+      // A page input listener may have set a newer style while insertText ran.
+      if (input.style.getPropertyValue('white-space') === 'pre-wrap' &&
+          input.style.getPropertyPriority('white-space') === 'important') {
+        if (whiteSpace) input.style.setProperty('white-space', whiteSpace, priority);
+        else input.style.removeProperty('white-space');
+      }
+    }
   }
 
   function timeline() {
@@ -259,29 +351,49 @@
   }
 
   async function send(text, expectedDraft, valid, beforeClick) {
-    if (transmitting) throw Error('已有消息正在发送。');
+    if (transmitting) {
+      traceSend('prefill', 'failed', 'send-active', composer(), expectedDraft);
+      throw Error('已有消息正在发送。');
+    }
+    sendTrace = [];
     const input = composer();
-    if (!input) throw Error('无法确认输入框，请手动接管。');
+    if (!input) {
+      traceSend('prefill', 'failed', 'no-editor', null, expectedDraft);
+      throw Error('无法确认输入框，请手动接管。');
+    }
+    let stage = 'prefill';
     function check(expected) {
-      if (!valid() || input !== composer() || busy()) throw Error('会话或编辑器状态发生变化，已暂停。');
+      if (!valid() || input !== composer() || busy()) {
+        traceSend(stage, 'failed', input !== composer() ? 'editor-replaced' : 'state-changed', input, expected);
+        throw Error('会话或编辑器状态发生变化，已暂停。');
+      }
       if (composing || input.matches(':disabled,[readonly]') ||
           input.querySelector('img,[contenteditable="false"],[data-lexical-decorator]')) {
+        traceSend(stage, 'failed', 'input-blocked', input, expected);
         throw Error('输入框正在编辑或包含附件，请手动接管。');
       }
-      if (read(input) !== expected) throw Error('输入框内容已变化，已保留草稿。');
+      const actual = read(input);
+      if (actual !== expected) {
+        traceSend(stage, 'failed', difference(expected, actual), input, expected, actual);
+        throw Error('输入框内容已变化，已保留草稿。');
+      }
+      traceSend(stage, 'ok', 'exact', input, expected, actual);
     }
     let inserted = false, submitted = false;
     transmitting = true;
     try {
       check(expectedDraft);
+      stage = 'focus';
       input.focus({ preventScroll: true });
       check(expectedDraft);
+      stage = 'after-fill';
       if (text !== expectedDraft) {
         fill(input, text);
         inserted = true;
         await delay(70);
       }
       check(text);
+      stage = 'wait-send';
       // ChatGPT replaces its voice button with Send only after the draft renders.
       const readyBy = Date.now() + 1500;
       let button;
@@ -292,24 +404,37 @@
         await delay(50);
       } while (Date.now() < readyBy);
       if (!button || button.matches(':disabled,[aria-disabled="true"]')) {
+        traceSend(stage, 'failed', 'send-unavailable', input, text);
         throw Error('发送按钮不可用，请检查输入框并手动接管。');
       }
       const previous = new Set(timeline());
       beforeClick?.();
       submitted = true;
+      stage = 'ack';
+      traceSend(stage, 'ok', 'ack-pending', input, text);
       dispatching = true;
       try { button.click(); } finally { dispatching = false; }
       const chatgpt = ['chatgpt.com','chat.openai.com'].includes(location.hostname);
       const deadline = Date.now() + (chatgpt ? 30000 : 7000);
       do {
-        if (!valid()) throw Error('连接已变化，请核对发送结果。');
+        if (!valid()) {
+          traceSend(stage, 'failed', 'state-changed', input, text);
+          throw Error('连接已变化，请核对发送结果。');
+        }
         const thread = timeline();
         const candidate = thread.findLast(node => author(node) === 'user');
-        if (candidate && !previous.has(candidate) && matchesText(candidate, text)) return candidate;
+        if (candidate && !previous.has(candidate) && matchesText(candidate, text)) {
+          traceSend(stage, 'ok', 'ack-confirmed', input, text);
+          return candidate;
+        }
         await delay(80);
       } while (Date.now() < deadline);
       throw Error('无法确认消息是否送达，请核对对话。已停止自动重发。');
     } catch (error) {
+      if (sendTrace.at(-1)?.status !== 'failed') {
+        traceSend(stage, 'failed', stage === 'ack' ? 'ack-unconfirmed' :
+          stage === 'after-fill' ? 'fill-failed' : 'send-error', input, stage === 'prefill' || stage === 'focus' ? expectedDraft : text);
+      }
       // Roll back only our own unsubmitted fill. Never replace a newer user draft.
       if (inserted && !submitted && input.isConnected && read(input) === text) {
         fill(input, expectedDraft);
@@ -413,5 +538,5 @@
     return details;
   }
 
-  globalThis.HarnessAdapter = { composer, read, session, pendingSession, onSend, send, watchReply, fold, intent, diagnostics };
+  globalThis.HarnessAdapter = { composer, read, session, pendingSession, onSend, send, watchReply, fold, intent, diagnostics, diagnosticTrace };
 })();
