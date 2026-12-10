@@ -1,156 +1,159 @@
-const {test}=require('node:test');
-const assert=require('node:assert/strict');
-const path=require('node:path');
-const {launch}=require('./launch.cjs');
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {setupDrawer,requests,until} = require('./drawer-helpers.cjs');
 
-for(const kind of ['file','directory']) {
-test('原生侧栏与悬浮球：拖动、后台执行与审批恢复 · '+kind,{skip:process.env.HARNESS_HEADED!=='1',timeout:45000},async t=>{
-  const {context,id,close}=await launch(path.resolve(__dirname,'../harness-local/extension'));t.after(close);
-  const url='https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-  await context.route(url,r=>r.fulfill({contentType:'text/html',body:`<main data-conversation-id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"></main><form><textarea data-composer-input></textarea><button data-send>发送</button></form><script>
-  window.sent=[];window.add=(role,text)=>{const el=document.createElement('div');el.dataset.messageAuthorRole=role;el.dataset.streaming='false';el.textContent=text;document.querySelector('main').append(el)};
-  document.querySelector('form').onsubmit=e=>{e.preventDefault();const input=document.querySelector('textarea');sent.push(input.value);add('user',input.value);input.value=''};</script>`}));
-  context.setDefaultTimeout(8000);
-  const page=await context.newPage();await page.goto(url);
-  const cdp=await context.browser().newBrowserCDPSession();t.after(()=>cdp.detach().catch(()=>{}));
-  const before=context.pages().length;
-  await page.locator('textarea').fill('读取本地文件');await page.locator('[data-send]').click();
-  let target;
-  for(let i=0;i<70;i++) {
-    target=(await cdp.send('Target.getTargets')).targetInfos.find(x=>x.url.startsWith('chrome-extension://'+id+'/panel-view.html#'));
-    if(target)break;await page.waitForTimeout(100);
-  }
-  assert.ok(target,'native side panel must load, no silent fallback');
-  let {sessionId}=await cdp.send('Target.attachToTarget',{targetId:target.targetId,flatten:false});
-  let serial=0;
-  cdp.on('Target.receivedMessageFromTarget',event=>{const m=JSON.parse(event.message);if(m.method==='Runtime.consoleAPICalled')console.log('PANEL_CONSOLE',m.params.args.map(a=>a.value));});
-  const command=(method,params={})=>new Promise((resolve,reject)=>{
-    const commandId=++serial;
-    const timer=setTimeout(()=>{cdp.off('Target.receivedMessageFromTarget',listen);reject(Error('panel command timeout: '+method));},10000);
-    const listen=event=>{if(event.sessionId!==sessionId)return;const message=JSON.parse(event.message);if(message.id!==commandId)return;clearTimeout(timer);cdp.off('Target.receivedMessageFromTarget',listen);message.error?reject(Error(JSON.stringify(message.error))):resolve(message.result);};
-    cdp.on('Target.receivedMessageFromTarget',listen);
-    cdp.send('Target.sendMessageToTarget',{sessionId,message:JSON.stringify({id:commandId,method,params})}).catch(reject);
+async function assertOrdinaryOwner(h) {
+  const owner = h.owners()[0];
+  assert.equal(h.owners().length, 1, 'one owner tab retains the local handles');
+  const windows = await owner.evaluate(async () => (await chrome.windows.getAll()).map(w => w.type));
+  assert.deepEqual(windows, ['normal'], 'selection never creates a popup window');
+  const cdp = await h.context.browser().newBrowserCDPSession();
+  try {
+    const {targetInfos} = await cdp.send('Target.getTargets');
+    assert.equal(targetInfos.filter(t => /\/(?:sidepanel|panel-view)\.html(?:#|$)/.test(t.url)).length, 0, 'no native side-panel target');
+  } finally { await cdp.detach(); }
+}
+
+for (const kind of ['file','directory']) {
+  test('默认扩展网页抽屉 · closed Shadow DOM 与二次选择授权 · ' + kind, {timeout:45000}, async t => {
+    const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../harness-local/extension/manifest.json')));
+    assert.ok(!manifest.permissions?.includes('sidePanel'), 'default manifest has no native sidePanel permission');
+    assert.equal(manifest.side_panel, undefined, 'default manifest has no native side panel');
+    assert.ok(manifest.content_scripts[0].js.includes('drawer.js'), 'drawer ships as a content script');
+    const h = await setupDrawer(t);
+    const owner = await h.open('读取本地文件');
+    assert.equal(await owner.evaluate(async () => (await chrome.tabs.getCurrent()).active), false, 'new owner starts as a background tab');
+    const state = await h.controls.snapshot();
+    assert.ok(state.exists && state.closed, 'workspace renders inside a closed shadow root on the chat page');
+    assert.equal(state.iframeCount, 0, 'drawer contains no iframe');
+    assert.equal(await h.page.locator('[data-local-workspace-drawer]').evaluate(el => el.shadowRoot), null, 'page JavaScript cannot traverse the drawer');
+    assert.equal(await h.page.locator('iframe').count(), 0, 'fixture has no frame surface');
+    await assertOrdinaryOwner(h);
+    await h.installOPFS(owner, kind, {cancelFirst:true});
+    await h.controls.click('pick-' + kind);
+    await owner.waitForFunction(async () => (await chrome.tabs.getCurrent()).active);
+    assert.equal(await owner.evaluate(() => __pickerCalls), 0, 'drawer focuses existing owner without automatically opening a chooser');
+    assert.equal(await owner.evaluate(() => document.activeElement?.dataset.action), 'pick-' + kind);
+    assert.equal(await h.page.evaluate(() => sent.length), 0, 'selection intent does not send the pending question');
+    await owner.locator('[data-action=pick-' + kind + ']').click();
+    await owner.waitForFunction(() => !document.querySelector('[data-action=confirm]'));
+    assert.equal(await h.page.evaluate(() => sent.length), 0, 'cancelled picker does not grant or send');
+    await owner.locator('[data-action=pick-' + kind + ']').click();
+    await owner.locator('[data-action=confirm]').waitFor();
+    await h.controls.wait('confirm');
+    assert.match((await h.controls.snapshot()).text, /确认本地访问/);
+    assert.equal(await h.page.evaluate(() => sent.length), 0, 'successful selection still awaits confirmation');
+    assert.deepEqual(await owner.evaluate(() => __pickerGestures), [true,true], 'native pickers retain a fresh trusted owner gesture');
+    if (kind === 'file') await owner.locator('[data-action=confirm]').click();
+    else await h.controls.click('confirm');
+    assert.match(await h.waitSent(1), /读取本地文件$/);
+    await h.page.waitForFunction(() => document.visibilityState === 'visible');
+    assert.equal(await owner.evaluate(async () => (await chrome.tabs.getCurrent()).active), false, 'confirmation returns focus to the original chat');
+    await h.controls.wait('disconnect');
+    assert.ok(h.context.pages().includes(owner), 'confirmation keeps owner alive');
+    await assertOrdinaryOwner(h);
   });
-  const evaluate=async expression=>{const result=await command('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true,userGesture:true});if(result.exceptionDetails)throw Error(JSON.stringify(result.exceptionDetails));return result.result.value;};
-  for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('[data-action=pick-file]')"))break;await page.waitForTimeout(100);}
-  assert.equal(context.pages().length,before+1,'one inactive extension owner tab, no popup');
-  const owner=context.pages().find(p=>p.url().includes('/index.html#'));
-  assert.ok(owner);
-  await owner.evaluate(async kind=>{
-    let root=await navigator.storage.getDirectory();
-    if(kind==='directory')root=await root.getDirectoryHandle('companion-demo',{create:true});
-    const file=await root.getFileHandle('panel.txt',{create:true});const stream=await file.createWritable();
-    await stream.write('native sidebar file');await stream.close();
-    window.__pickerCalls=0;window.__pickerGestures=[];window.__cancelNextPick=true;
-    const pick=()=>{
-      window.__pickerCalls++;window.__pickerGestures.push(navigator.userActivation?.isActive===true);
-      if(window.__cancelNextPick){window.__cancelNextPick=false;throw new DOMException('cancelled','AbortError');}
-    };
-    window.showOpenFilePicker=async()=>{pick();return [file];};
-    window.showDirectoryPicker=async()=>{pick();return root;};
-  },kind);
-  // Even when the native picker API exists, the side panel only transfers
-  // selection intent. A fresh trusted click in the top-level owner opens it.
-  await evaluate("window.__sidePickerCalls=0;window.showOpenFilePicker=window.showDirectoryPicker=()=>{window.__sidePickerCalls++;throw new Error('side picker forbidden')}");
-  await evaluate(`document.querySelector('[data-action=pick-${kind}]').click()`);
-  await owner.waitForFunction(async()=> (await chrome.tabs.getCurrent()).active);
-  assert.equal(await owner.evaluate(()=>window.__pickerCalls),0,'focusing owner never opens a native picker');
-  assert.equal(await evaluate('window.__sidePickerCalls'),0,'side panel never calls its native picker');
-  assert.equal(context.pages().length,before+1,'selection focuses the existing owner without another tab or popup');
-  assert.equal(await page.evaluate(()=>sent.length),0,'selection intent never confirms access or sends the pending question');
-  assert.equal(await owner.evaluate(()=>document.activeElement?.dataset.action),'pick-'+kind,'requested owner control receives focus');
-  await owner.locator('[data-action=pick-'+kind+']').click();
-  await owner.waitForFunction(()=>document.body.innerText.includes('尚未建立连接'));
-  assert.equal(await owner.locator('[data-action=confirm]').count(),0,'cancelled owner picker does not enter confirmation');
-  assert.equal(await page.evaluate(()=>sent.length),0,'cancelling owner picker does not send anything');
-  await owner.locator('[data-action=pick-'+kind+']').click();
-  await owner.locator('[data-action=confirm]').waitFor();
-  for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('[data-action=confirm]')"))break;await page.waitForTimeout(100);}
-  assert.equal(await evaluate("!!document.querySelector('[data-action=confirm]')"),true,'owner confirmation synchronizes to native panel');
-  assert.equal(await page.evaluate(()=>sent.length),0,'successful picker still awaits explicit confirmation');
-  assert.deepEqual(await owner.evaluate(()=>window.__pickerGestures),[true,true],'owner native pickers retain direct user activation');
-  await owner.locator('[data-action=confirm]').click();
-  try { await page.waitForFunction(()=>sent.length===1); } catch(e) { console.log('PANEL',await evaluate('document.body.innerText')); console.log('CHAT',await page.locator('textarea').inputValue()); throw e; }
-  await page.waitForFunction(()=>document.visibilityState==='visible');
-  assert.equal(await owner.evaluate(async()=> (await chrome.tabs.getCurrent()).active),false,'explicit confirmation returns to the original chat');
-  assert.ok(context.pages().includes(owner),'confirmation retains owner to maintain the connection');
-  for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('[data-action=disconnect]')"))break;await page.waitForTimeout(100);}
-  assert.equal(await evaluate("!!document.querySelector('[data-action=disconnect]')"),true,'native panel stays synchronized after owner confirmation');
-  // Hiding the native panel must destroy only the view, never the owner.
-  await evaluate("document.querySelector('[data-action=collapse]').click()");
-  await page.waitForTimeout(250);
-  const chatCDP=await context.newCDPSession(page);
-  let ax=await chatCDP.send('Accessibility.getFullAXTree');
-  assert.ok(ax.nodes.some(n=>n.name?.value==='展开本地工作区'));
-  const ball=()=>page.evaluate(()=>{const host=[...document.body.children].find(el=>el.style.getPropertyValue('right')&&el.style.getPropertyValue('bottom'));const r=host.getBoundingClientRect();return {x:r.left,y:r.top,w:r.width,h:r.height};});
-  const start=await ball();
-  await page.mouse.move(start.x+26,start.y+26);await page.mouse.down();await page.mouse.move(120,160,{steps:12});await page.mouse.up();
-  const moved=await ball();assert.ok(Math.abs(moved.x-start.x)>20);assert.ok(moved.x>=0&&moved.y>=0);
-  const prompt=await page.evaluate(()=>sent[0]);const taskId=JSON.parse(prompt.split('\n').find(l=>l.startsWith('{'))).taskId;
-  await page.evaluate(request=>{add('assistant','我会读取已授权文件。');add('assistant','```json\n'+JSON.stringify(request)+'\n```');},{version:1,taskId,requestId:'r1',tool:'local_read',args:{path:'panel.txt'}});
-  try { await page.waitForFunction(()=>sent.length===2); } catch(e) { console.log('PANEL',await evaluate('document.body.innerText')); console.log('REPLY',await page.locator('main').innerText()); throw e; }
-  assert.equal(JSON.parse(await page.evaluate(()=>sent[1])).result.text,'native sidebar file');
-  await page.evaluate(request=>add('assistant',JSON.stringify(request)),{version:1,taskId,requestId:'r2',tool:'local_edit',args:{path:'panel.txt',version:JSON.parse(await page.evaluate(()=>sent[1])).result.version,edits:[{old:'native sidebar file',new:'approved companion file'}]}});
-  await page.waitForTimeout(900);
-  ax=await chatCDP.send('Accessibility.getFullAXTree');
-  assert.ok(ax.nodes.some(n=>n.name?.value?.includes('等待你审批修改')));
-  const disk=()=>owner.evaluate(async kind=>{let root=await navigator.storage.getDirectory();if(kind==='directory')root=await root.getDirectoryHandle('companion-demo');return (await (await root.getFileHandle('panel.txt')).getFile()).text();},kind);
-  assert.equal(await disk(),'native sidebar file','collapsed approval must not write');
-  await page.mouse.click(moved.x+26,moved.y+26);
-  for(let i=0;i<70;i++) {
-    target=(await cdp.send('Target.getTargets')).targetInfos.find(x=>x.url.startsWith('chrome-extension://'+id+'/panel-view.html#'));
-    if(target)break;await page.waitForTimeout(100);
-  }
-  assert.ok(target);({sessionId}=await cdp.send('Target.attachToTarget',{targetId:target.targetId,flatten:false}));
-  let approval=false;
-  for(let i=0;i<40;i++){if(await evaluate("!!document.querySelector('[data-action=approve]')")){approval=true;break;}await page.waitForTimeout(100);}
-  assert.ok(approval,'original approval restores after expansion');
-  // Browser X destroys the view while an approval is pending. Restarting the
-  // worker must still rediscover the owner and the exact same approval.
-  await cdp.send('Target.closeTarget',{targetId:target.targetId});
-  await page.waitForTimeout(250);
-  const workerTarget=(await cdp.send('Target.getTargets')).targetInfos.find(t=>t.type==='service_worker'&&t.url.endsWith('/worker.js'));
-  if(workerTarget)await cdp.send('Target.closeTarget',{targetId:workerTarget.targetId});
-  assert.equal(await disk(),'native sidebar file');
-  const again=await ball();await page.mouse.click(again.x+26,again.y+26);
-  target=null;
-  for(let i=0;i<70;i++){target=(await cdp.send('Target.getTargets')).targetInfos.find(x=>x.url.startsWith('chrome-extension://'+id+'/panel-view.html#'));if(target)break;await page.waitForTimeout(100);}
-  assert.ok(target);({sessionId}=await cdp.send('Target.attachToTarget',{targetId:target.targetId,flatten:false}));
-  for(let i=0;i<40;i++){if(await evaluate("!!document.querySelector('[data-action=approve]')"))break;await page.waitForTimeout(100);}
+}
 
-  await command('Runtime.enable');
-  await evaluate("document.querySelector('[data-action=approve]').click()");
-  try{await page.waitForFunction(()=>sent.length===3);}catch(e){console.log('VIEW',await evaluate('document.body.innerText'));console.log('OWNER',await owner.locator('body').innerText());throw e;}
-  assert.equal(JSON.parse(await page.evaluate(()=>sent[2])).result.written,true);
-  assert.equal(await disk(),'approved companion file');
-  await page.evaluate(()=>add('assistant','已完成修改。'));await page.waitForTimeout(800);
-  if(kind==='directory') {
-    // Real native-panel controls carry a pasted request to the owner, then
-    // send the result to the model without a second manual copy.
-    await page.locator('textarea').fill('继续读取本地文件');await page.locator('textarea').press('Enter');
-    await page.waitForFunction(()=>sent.length===4);
-    const later=JSON.parse((await page.evaluate(()=>sent[3])).split('\n').find(l=>l.startsWith('{'))).taskId;
-    await evaluate("document.querySelector('[data-action=show-manual]').click()");
-    for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('#request')"))break;await page.waitForTimeout(100);}
-    const request={version:1,taskId:later,requestId:'r1',tool:'local_read',args:{path:'panel.txt'}};
-    await page.evaluate(request=>add('assistant',JSON.stringify(request)),request);
-    await evaluate(`(()=>{const input=document.querySelector('#request');input.value=${JSON.stringify(JSON.stringify(request))};input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[data-action=manual]').click()})()`);
-    await page.waitForFunction(()=>sent.length===5);
-    assert.equal(JSON.parse(await page.evaluate(()=>sent[4])).result.text,'approved companion file');
-    await page.evaluate(()=>add('assistant','已完成读取。'));await page.waitForTimeout(800);
-  }
-  await evaluate("document.querySelector('[data-action=disconnect]').click()");
-  await page.waitForTimeout(300);
-  await page.locator('textarea').fill('再次读取本地文件');await page.locator('[data-send]').click();
-  let reconnected=false;
-  for(let i=0;i<50;i++){if(await evaluate("!!document.querySelector('[data-action=pick-file]')")){reconnected=true;break;}await page.waitForTimeout(100);}
-  assert.ok(reconnected,'disconnect then reconnect must reuse native sidebar');
-  const reopenedOwner=context.pages().find(p=>p.url().includes('/index.html#'));
-  assert.ok(reopenedOwner);await reopenedOwner.close();
-  for(let i=0;i<30;i++){if(await evaluate("document.body.innerText.includes('连接已断开')"))break;await page.waitForTimeout(100);}
-  assert.equal(await evaluate("document.body.innerText.includes('连接已断开')"),true,'closing the owner tab visibly invalidates the native panel');
-  const worker=context.serviceWorkers()[0];
-  assert.equal(await worker.evaluate(async()=> (await chrome.windows.getAll()).length),1);
+test('网页抽屉 · 收起后自动读取、拖动悬浮球、恢复同一审批并写入', {timeout:45000}, async t => {
+  const h = await setupDrawer(t);
+  const owner = await h.open();
+  await h.grant(owner, 'file');
+  const req = requests(await h.page.evaluate(() => sent[0]));
+  await h.controls.click('collapse');
+  assert.equal((await h.controls.snapshot()).visible, false, 'collapse hides the drawer on the chat page');
+  const start = await until(h.controls.ball, Boolean, 'collapsed draggable ball');
+  await h.page.mouse.move(start.x, start.y);
+  await h.page.mouse.down();
+  await h.page.mouse.move(120,160,{steps:12});
+  await h.page.mouse.up();
+  const moved = await h.controls.ball();
+  assert.ok(Math.abs(moved.x - start.x) > 20, 'collapsed ball can be dragged');
+  assert.ok(moved.x >= 0 && moved.y >= 0, 'dragged ball remains within the page');
+  await h.reply(req('local_read', {path:'drawer.txt'}));
+  const read = JSON.parse(await h.waitSent(2)).result;
+  assert.equal(read.text, 'original drawer file', 'collapsed view keeps background processing alive');
+  await h.reply(req('local_edit', {path:'drawer.txt',version:read.version,edits:[{old:'original',new:'approved'}]}));
+  await until(async () => (await h.controls.snapshot()).text, text => text.includes('批准'), 'approval synchronized while collapsed');
+  assert.equal(await h.disk(owner), 'original drawer file', 'pending approval cannot modify the file');
+  assert.equal(await h.page.evaluate(() => sent.length), 2);
+  await h.controls.clickBall();
+  await h.controls.wait('approve');
+  const approval = await h.controls.snapshot();
+  assert.match(approval.text, /drawer\.txt/);
+  assert.match(approval.text, /original/);
+  assert.match(approval.text, /approved/);
+  await h.controls.click('collapse');
+  assert.equal(await h.disk(owner), 'original drawer file', 'collapsing a pending approval leaves the file untouched');
+  await h.controls.clickBall();
+  await h.controls.wait('approve');
+  const restored = await h.controls.snapshot();
+  assert.match(restored.text, /original/);
+  assert.match(restored.text, /approved/, 'same proposal restores on expansion');
+  await h.controls.click('approve');
+  assert.equal(JSON.parse(await h.waitSent(3)).result.written, true);
+  assert.equal(await h.disk(owner), 'approved drawer file');
+  assert.equal(h.owners()[0], owner, 'hide/show reuse the original owner');
+  await assertOrdinaryOwner(h);
 });
 
-}
+test('网页抽屉 · 手动 JSON 自动回传、断开重连与 owner 关闭提示', {timeout:45000}, async t => {
+  const h = await setupDrawer(t);
+  const owner = await h.open();
+  await h.grant(owner, 'directory');
+  const req = requests(await h.page.evaluate(() => sent[0]));
+  await h.controls.click('show-manual');
+  await h.controls.fill('request', JSON.stringify(req('local_read', {path:'drawer.txt'})));
+  await h.controls.click('manual');
+  const manual = JSON.parse(await h.waitSent(2));
+  assert.equal(manual.ok, true);
+  assert.equal(manual.result.text, 'original drawer file', 'manual JSON result returns to chat without a second copy step');
+  assert.equal(await h.disk(owner), 'original drawer file');
+  await h.controls.wait('disconnect');
+  await h.controls.click('disconnect');
+  await h.page.locator('textarea').fill('再次读取本地文件');
+  await h.page.locator('[data-send]').click();
+  await h.controls.wait('pick-file');
+  const nextOwner = await until(h.owners, owners => owners.length === 1, 'single replacement owner');
+  await assertOrdinaryOwner(h);
+  await nextOwner[0].close();
+  await h.controls.waitText('连接已断开');
+  assert.equal((await h.controls.snapshot()).actions.includes('approve'), false, 'closed owner cannot leave a live approval');
+});
+
+test('网页抽屉 · 首写权限由授权页真实点击请求后写入并返回聊天', {timeout:45000}, async t => {
+  const h = await setupDrawer(t);
+  const owner = await h.open();
+  await h.grant(owner, 'file');
+  await owner.evaluate(() => {
+    window.__qaWriteGranted = false;
+    window.__qaPermissionGestures = [];
+    FileSystemFileHandle.prototype.queryPermission = async function(options) {
+      return options?.mode === 'readwrite' && !__qaWriteGranted ? 'prompt' : 'granted';
+    };
+    FileSystemFileHandle.prototype.requestPermission = async function() {
+      __qaPermissionGestures.push(navigator.userActivation?.isActive === true);
+      __qaWriteGranted = true;
+      return 'granted';
+    };
+  });
+  const req = requests(await h.page.evaluate(() => sent[0]));
+  await h.reply(req('local_read', {path:'drawer.txt'}));
+  const read = JSON.parse(await h.waitSent(2)).result;
+  await h.reply(req('local_edit', {path:'drawer.txt',version:read.version,edits:[{old:'original',new:'permission-approved'}]}));
+  await h.controls.waitText('到授权页批准写入');
+  assert.equal(await h.disk(owner), 'original drawer file');
+  await h.controls.click('approve');
+  await owner.waitForFunction(async () => (await chrome.tabs.getCurrent()).active);
+  assert.equal(await h.disk(owner), 'original drawer file', 'focusing owner cannot approve or write');
+  assert.deepEqual(await owner.evaluate(() => __qaPermissionGestures), [], 'drawer never requests the owner write permission');
+  await owner.locator('[data-action=approve]').click();
+  assert.equal(JSON.parse(await h.waitSent(3)).result.written, true);
+  const gestures = await owner.evaluate(() => __qaPermissionGestures);
+  assert.ok(gestures.length > 0 && gestures.every(Boolean), 'permission requests retain a fresh owner user gesture');
+  assert.equal(await h.disk(owner), 'permission-approved drawer file');
+  await h.page.waitForFunction(() => document.visibilityState === 'visible');
+  assert.equal(await owner.evaluate(async () => (await chrome.tabs.getCurrent()).active), false, 'owner approval returns to the original chat');
+});

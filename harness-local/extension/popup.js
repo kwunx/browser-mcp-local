@@ -16,67 +16,124 @@ const labels = {
 let selected, root, task, pending, draft = '', screen, transfer = '', manual = false;
 let transferId=0, transferKind='', delivery='ready';
 let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
-let pageDiagnostics = {}, site = 'AI 网页', manualReason = '', ownerPicking = false, returnAfterGrant=false;
+let pageDiagnostics = {}, site = 'AI 网页', manualReason = '', ownerPicking = false, returnAfterGrant=false, returnAfterApproval=null;
 const checks = new Map();
 const side = params.get('surface') === 'owner';
 const ui = new BroadcastChannel('workspace-ui-'+params.get('key'));
 let latestUI, uiRevision=0, ownerCollapsed=false;
 const errorName = error => ['AbortError','DataCloneError','SecurityError','NotAllowedError','NotFoundError','TypeError'].includes(error?.name) ? error.name : 'Error';
 function postUI(message) {
-  try { ui.postMessage(message); return true; }
-  catch(e) { diagnostics.record('owner-broadcast',{status:'error',errorName:errorName(e),revision:uiRevision}); return false; }
+  let delivered=false;
+  try {ui.postMessage(message);delivered=true;}
+  catch(e) {diagnostics.record('owner-broadcast',{status:'error',errorName:errorName(e),revision:uiRevision});}
+  // The page drawer receives serializable UI data only. Native handles never
+  // cross this port into the host document, including approval handles.
+  if(!Object.hasOwn(message,'handle')) {
+    try {port.postMessage({type:'ui',message});delivered=true;}
+    catch(e) {diagnostics.record('owner-broadcast',{status:'error',errorName:errorName(e),revision:uiRevision});}
+  }
+  return delivered;
 }
 function publish() {
   if(!latestUI)return;
-  // Ordinary UI state must not depend on cloning a native filesystem handle.
   latestUI.support=diagnostics.snapshot();
   postUI({type:'state',state:latestUI,revision:uiRevision});
+  // Keep the old extension-only view usable without exposing its handle to the drawer.
   if(screen==='approval' && root && !postUI({type:'approval-handle',handle:root,revision:uiRevision})) {
     postUI({type:'handle-unavailable',revision:uiRevision});
   }
 }
 function receipt(msg,status,message='') {
-  postUI({type:msg.type==='picked'?'picked-result':'action-result',operationId:msg.operationId,action:msg.action,status,message,revision:uiRevision});
+  postUI({type:'action-result',operationId:msg.operationId,action:msg.action||msg.type,status,message,revision:uiRevision});
 }
-ui.onmessage=event=>{
-  const msg=event.data;
-  if(msg?.type==='hello') { ownerCollapsed=false;publish(); send({type:'visibility',collapsed:false}); return; }
-  if(msg?.type==='bye') { ownerCollapsed=true;send({type:'visibility',collapsed:true}); return; }
-  if(!msg || !['picked','action','draft'].includes(msg.type))return;
-  if(closed || msg.revision!==uiRevision) {
+const remoteActions=new Set(['confirm','chooseAgain','cancel','disconnect','approve','reject','showManual','resume','manual','manualOnly','sendResult','returnHarness','back']);
+function sameApproval(item,revision) {
+  return !closed && screen==='approval' && pending===item && item?.active===task && uiRevision===revision && !reviewing;
+}
+async function preparePicker(kind,revision) {
+  if(closed||screen!=='pick'||ownerPicking||revision!==uiRevision||!['file','directory'].includes(kind))return false;
+  returnAfterGrant=true;
+  show('pick','请在此页点击“'+(kind==='directory'?'选择文件夹':'选择文件')+'”，选择后核对访问范围并确认。',
+    {selectionKind:kind,selectionNotice:'在此授权页完成选择；确认后将返回原对话。'});
+  const prepared=uiRevision;
+  await focusOwner();
+  if(closed)return false;
+  if(screen==='pick'&&uiRevision===prepared)document.querySelector('[data-action="pick-'+kind+'"]')?.focus?.();
+  return true;
+}
+async function focusApproval(item,revision) {
+  if(!sameApproval(item,revision))return false;
+  returnAfterApproval=item;
+  await focusOwner();
+  if(closed||pending!==item||item.active!==task)return false;
+  document.querySelector('[data-action="approve"]')?.focus?.();
+  return true;
+}
+async function remoteApprove(msg) {
+  const item=pending,expected=uiRevision,scope=root;
+  if(!sameApproval(item,expected)){receipt(msg,'stale','审批已变化，本次操作未执行。');return;}
+  let permission;
+  try {permission=await scope.queryPermission({mode:'readwrite'});}
+  catch {permission='prompt';}
+  if(root!==scope||!sameApproval(item,expected)){receipt(msg,'stale','审批已变化，本次操作未执行。');return;}
+  if(permission!=='granted') {
+    item.requiresWriteGrant=true;
+    show('approval','请在授权页查看差异，再点击批准以授予写入权限。',{proposal:item.proposal,requiresWriteGrant:true});
+    const focused=await focusApproval(item,uiRevision);
+    receipt(msg,focused?'accepted':'stale',focused?'请在授权页再次点击批准。':'审批已变化，本次操作未执行。');return;
+  }
+  item.requiresWriteGrant=false;
+  await decide(true,true);
+  receipt(msg,'accepted');
+}
+async function handleUI(msg) {
+  if(!msg||typeof msg!=='object')return;
+  if(msg.type==='hello') {
+    if(closed){postUI({type:'closed'});return;}
+    ownerCollapsed=false;publish();send({type:'visibility',collapsed:false,...(Number.isSafeInteger(msg.visibilityId)?{visibilityId:msg.visibilityId}:{})});return;
+  }
+  if(msg.type==='bye'){ownerCollapsed=true;send({type:'visibility',collapsed:true,...(Number.isSafeInteger(msg.visibilityId)?{visibilityId:msg.visibilityId}:{})});return;}
+  if(!['action','draft','open-picker','focus-approval','open-owner'].includes(msg.type)) {
+    if(msg.type==='picked')receipt(msg,'error','请在授权页点击选择文件或文件夹。');return;
+  }
+  if(closed||msg.revision!==uiRevision) {
     diagnostics.record('owner-receive',{status:'stale',revision:uiRevision,expectedRevision:msg.revision});
-    if(msg.type!=='draft')receipt(msg,'stale','界面已变化，本次操作未执行。请查看当前界面后重新操作。');
+    if(msg.type!=='draft')receipt(msg,'stale','界面已变化，本次操作未执行。请查看当前界面后重新操作。');return;
+  }
+  if(msg.type==='draft') {
+    if(screen==='manual'&&typeof msg.value==='string'&&msg.value.length<=3*1024*1024)latestUI.requestDraft=msg.value;
     return;
   }
-  if(msg.type==='draft' && screen==='manual' && typeof msg.value==='string' && msg.value.length<=3*1024*1024) {latestUI.requestDraft=msg.value;return;}
-  if(msg.type==='picked') {
-    if(screen!=='pick' || typeof msg.operationId!=='string' || !/^[a-zA-Z0-9:-]{1,90}$/.test(msg.operationId)) {
-      receipt(msg,'stale','选择界面已变化，本次选择未被接受。请重新选择。');return;
+  try {
+    if(msg.type==='open-picker') {
+      const accepted=await preparePicker(msg.kind,msg.revision);
+      receipt(msg,accepted?'accepted':'stale',accepted?'请在授权页点击选择按钮。':'选择界面已变化，请重新操作。');return;
     }
-    try {
-      validateSelection(msg.handle);selected=msg.handle;
-      diagnostics.record('owner-selection',{status:'accepted',revision:uiRevision,kind:selected.kind});
-      show('confirm','',{selectionOperation:msg.operationId});receipt(msg,'accepted');
-    } catch(e) {
-      diagnostics.record('owner-selection',{status:'error',errorName:errorName(e),revision:uiRevision});
-      receipt(msg,'error',ioError(e).message);show('pick',ioError(e).message);
+    if(msg.type==='open-owner'){await focusOwner();receipt(msg,'accepted');return;}
+    if(msg.type==='focus-approval') {
+      const accepted=await focusApproval(pending,msg.revision);
+      receipt(msg,accepted?'accepted':'stale',accepted?'请在授权页查看差异并批准。':'审批已变化，本次操作未执行。');return;
     }
-  } else if(msg.type==='action' && Object.hasOwn(actions,msg.action)) {
-    try {
-      Promise.resolve(actions[msg.action](msg.value)).catch(e=>{
-        diagnostics.record('owner-action',{status:'error',errorName:errorName(e),revision:uiRevision});
-        const message='运行页未能完成操作，请在运行页查看并重试。';
-        // An initial receipt acknowledges delivery, not asynchronous completion.
-        // Publish failures as canonical state even after that receipt was read.
-        if(!closed)show(screen||'pick',message,{
-          proposal:latestUI?.proposal,busy:latestUI?.busy,requestDraft:latestUI?.requestDraft
-        });
-        receipt(msg,'error',message);
-      });
-      receipt(msg,'accepted');
-    } catch(e) {receipt(msg,'error',ioError(e).message);}
+    if(!remoteActions.has(msg.action)) {receipt(msg,'error','此操作不可从抽屉执行，请在授权页继续。');return;}
+    if(['approve','reject'].includes(msg.action)&&!sameApproval(pending,msg.revision)) {
+      receipt(msg,'stale','审批已变化，本次操作未执行。');return;
+    }
+    if(msg.action==='approve'){await remoteApprove(msg);return;}
+    if(msg.action==='confirm'&&(screen!=='confirm'||!selected)) {receipt(msg,'stale','访问范围已变化，请重新确认。');return;}
+    if(['manual','manualOnly','sendResult'].includes(msg.action)&&screen!=='manual') {receipt(msg,'stale','当前任务已变化，请查看抽屉后重新操作。');return;}
+    Promise.resolve(actions[msg.action](msg.value)).catch(e=>{
+      diagnostics.record('owner-action',{status:'error',errorName:errorName(e),revision:uiRevision});
+      const message='授权页未能完成操作，请查看当前状态后重试。';
+      if(!closed)show(screen||'pick',message,{proposal:latestUI?.proposal,busy:latestUI?.busy,requestDraft:latestUI?.requestDraft});
+      receipt(msg,'error',message);
+    });
+    receipt(msg,'accepted');
+  } catch(e) {
+    diagnostics.record('owner-action',{status:'error',errorName:errorName(e),revision:uiRevision});
+    receipt(msg,'error','未能打开授权页或完成操作，请查看当前状态后重试。');
   }
-};
+}
+ui.onmessage=event=>{handleUI(event.data);};
 ui.onmessageerror=()=>{
   diagnostics.record('owner-receive',{status:'error',errorName:'DataCloneError',revision:uiRevision});
   if(!closed)show(screen||'pick','侧栏选择未能传到运行页。请在运行页继续选择并确认。',{
@@ -93,23 +150,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if(message?.type==='focus-workspace' && message.key===params.get('key')) {
     const selection=message.selection;
     if(selection!==undefined) {
-      if(!selection||!['file','directory'].includes(selection.kind)||!Number.isSafeInteger(selection.revision)||
-        screen!=='pick'||ownerPicking||selection.revision!==uiRevision) {
-        respond({focused:false,stale:true});return;
-      }
-      returnAfterGrant=true;
-      show('pick','请在此页点击“'+(selection.kind==='directory'?'选择文件夹':'选择文件')+'”，选择后核对访问范围并确认。',
-        {selectionKind:selection.kind,selectionNotice:'为兼容侧栏的文件选择限制，在此授权页完成选择；确认后将返回原对话。'});
+      preparePicker(selection?.kind,selection?.revision).then(focused=>respond({focused,stale:!focused}),()=>respond({focused:false}));return true;
     }
-    focusOwner().then(()=>{
-      if(closed){respond({focused:false});return;}
-      if(selection&&screen==='pick')document.querySelector('[data-action="pick-'+selection.kind+'"]')?.focus?.();
-      respond({focused:true});
-    },()=>respond({focused:false}));return true;
+    focusOwner().then(()=>respond({focused:!closed}),()=>respond({focused:false}));return true;
   }
   if(message?.type!=='locate-workspace')return;
   chrome.windows.getCurrent().then(
-    window => respond({type:'workspace', windowId:window.id,viewURL:chrome.runtime.getURL('panel-view.html')+location.hash}),
+    window => respond({type:'workspace',windowId:window.id,chatTabId:Number(params.get('tab')),documentId:params.get('doc')||undefined,key:params.get('key')}),
     () => respond({type:'unavailable'})
   );
   return true;
@@ -127,14 +174,14 @@ function show(next, message = '', extra = {}) {
   const handle = selected || root;
   latestUI={screen, message, logs, draft, name:handle?.name, kind:handle?.kind, transfer,
     transferKind,delivery,canSendResult:!!task&&!task.running&&!pending&&transferKind==='result'&&['ready','blocked'].includes(delivery),
-    needsQuestion:!task, diagnostics:pageDiagnostics, paused, site, support:diagnostics.snapshot(), ...extra};
+    needsQuestion:!task, diagnostics:pageDiagnostics, paused, site, requiresWriteGrant:screen==='approval'&&pending?.requiresWriteGrant!==false, support:diagnostics.snapshot(), ...extra};
   uiRevision++;
   render(latestUI, actions); publish();
   if(side){
     const note=document.createElement('p');note.className='subtle';note.textContent='此标签页维持本地连接，可留在后台。请保持此页打开。';
     document.getElementById('workspace').append(note);
   }
-  if(!side){
+  {
     const collapse=document.createElement('button');collapse.type='button';collapse.className='collapse-toggle';collapse.dataset.action='collapse';collapse.textContent='收起为悬浮球';
     collapse.onclick=()=>{ownerCollapsed=true;send({type:'visibility',collapsed:true});returnToChat().catch(()=>{});};
     document.getElementById('workspace').prepend(collapse);
@@ -163,6 +210,7 @@ function invalidate() {
   manualReason = '';
   paused = false;
   reviewing = false;
+  returnAfterApproval=null;
   if (pending) pending.reject(fatal('审批已失效。'));
   pending = null;
   for (const finish of [...checks.values()]) finish(false);
@@ -202,26 +250,31 @@ function checkBinding(active, options = {}) {
     send({type:'check', seq:key, task:active.id});
   });
 }
-function ask(active, proposal) {
+async function ask(active, proposal) {
   if (active !== task || pending) throw fatal('当前审批已失效。');
   const signature = JSON.stringify([proposal.tool, proposal.path, proposal.after]);
   if (active.denied.has(signature)) throw Error('用户已拒绝该修改。');
+  const scope=root;let permission;
+  try {permission=await scope.queryPermission({mode:'readwrite'});}
+  catch {permission='prompt';}
+  if(closed||active!==task||pending||root!==scope)throw fatal('当前审批已失效。');
   return new Promise((resolve, reject) => {
-    pending = {proposal, resolve, reject, active, signature};
+    pending = {proposal, resolve, reject, active, signature,requiresWriteGrant:permission!=='granted'};
     status(manual ? 'manual' : 'approval', '待审批 · ' + proposal.path);
     show('approval', '', {proposal});
     focus(true);
   });
 }
-async function decide(yes) {
+async function decide(yes,remote=false) {
   const item = pending;
-  if (!item || item.active !== task || reviewing) return;
+  if (closed || screen!=='approval' || !item || item.active !== task || reviewing) return;
   reviewing = true;
   show('approval', '', {proposal:item.proposal, busy:true});
   try {
     // Request permission in the click handler while transient activation is available.
-    if (yes) await requestWrite(root);
-    if (pending !== item) return;
+    if (yes&&!remote) await requestWrite(root);
+    if (closed || pending !== item || item.active!==task) return;
+    if(yes)item.requiresWriteGrant=false;
     if (!yes) task.denied.add(item.signature);
     item.resolve(yes);
   } catch (e) {
@@ -323,6 +376,12 @@ async function receive(raw, fromManual = false, continueAutomatically = false) {
     }
   } finally {
     active.running = false;
+    if(returnAfterApproval?.active===active&&!pending) {
+      returnAfterApproval=null;
+      if(!closed&&task===active)await returnToChat().catch(()=>{
+        if(!closed&&task===active)show(screen,'本地操作已处理，请手动切回原聊天标签页。',{requestDraft:latestUI?.requestDraft});
+      });
+    }
   }
 }
 
@@ -432,13 +491,14 @@ port.onMessage.addListener(msg => {
       draft = msg.draft;
       composerKnown = msg.composerKnown;
       pageDiagnostics = msg.diagnostics || {};
-      show('pick', !composerKnown ? '未识别到输入框，连接后可手动复制问题和结果。' : !side ? '当前浏览器未能启用原生侧栏，使用普通扩展标签页。选择后会返回聊天，审批时切回本页。' : '');
+      show('pick', !composerKnown ? '未识别到输入框，连接后可手动复制问题和结果。' : '');
       break;
     case 'diagnostic':
       diagnostics.record('adapter',msg.trace);
       if(latestUI){latestUI.support=diagnostics.snapshot();publish();}
       break;
-    case 'reveal': ownerCollapsed=false;send({type:'visibility',collapsed:false});chrome.tabs.getCurrent().then(tab=>tab&&chrome.tabs.update(tab.id,{active:true})); break;
+    case 'ui-action': handleUI(msg.message); break;
+    case 'reveal': handleUI({type:'hello'}); break;
     case 'focus': focus(['approval','manual'].includes(screen)); break;
     case 'replace': chooseAgain(); break;
     case 'start': start(msg.draft); break;

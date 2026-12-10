@@ -5,7 +5,7 @@
   if (!inScope()) return;
 
   let link = null, state = 'idle', notice = '', bypass = false;
-  let stopped = false, position=null, dragging=null, dragged=false;
+  let stopped = false, position=null, dragging=null, dragged=false, staleDrawer=null;
   const host = document.createElement('div');
   const shadow = host.attachShadow({mode:'closed'});
   const style = document.createElement('style');
@@ -127,7 +127,39 @@
   chip.addEventListener('pointercancel',()=>{dragging=null;dragged=false;});
   async function reveal(){
     if(!link)return;
-    try{const result=await chrome.runtime.sendMessage({type:'reveal'});if(!result?.opened)post({type:'reveal'});}catch{post({type:'reveal'});}
+    if(link.drawer){showDrawer(link);return;}
+    try{
+      const result=await chrome.runtime.sendMessage({type:'reveal',key:link.key});
+      if(result?.surface==='drawer'&&globalThis.WorkspaceDrawer)showDrawer(link);
+      else if(!result?.opened)post({type:'reveal'});
+    }catch{post({type:'reveal'});}
+  }
+  function ensureDrawer(binding){
+    if(binding!==link||!globalThis.WorkspaceDrawer)return null;
+    if(!binding.drawer)binding.drawer=WorkspaceDrawer.create(message=>{
+      if(message.type==='reconnect') {
+        if(!link){staleDrawer?.destroy();staleDrawer=null;open(adapter.read());}
+        return;
+      }
+      if(binding===link&&valid(binding)){
+        if(message.type==='bye'){
+          binding.visibilityId=(binding.visibilityId||0)+1;
+          binding.collapsed=true;binding.drawer?.hide();paint();
+          message={...message,visibilityId:binding.visibilityId};
+        }
+        post({type:'ui-action',message});
+      }
+      else if(binding===link)check();
+    });
+    return binding.drawer;
+  }
+  function showDrawer(binding){
+    if(binding!==link)return;
+    const drawer=ensureDrawer(binding);
+    if(!drawer){post({type:'reveal'});return;}
+    binding.surface='drawer';binding.collapsed=false;drawer.show();
+    binding.visibilityId=(binding.visibilityId||0)+1;
+    post({type:'ui-action',message:{type:'hello',visibilityId:binding.visibilityId}});paint();
   }
   document.addEventListener('pointerdown', e => { if (e.target !== host) panel.hidden = true; }, true);
 
@@ -142,6 +174,10 @@
     old?.unwatch?.();
     clearTimeout(old?.timer);
     old?.port?.disconnect();
+    if(old?.drawer){
+      staleDrawer?.destroy();staleDrawer=old.drawer;
+      staleDrawer.receive({type:'closed'});
+    }
     state = 'idle';
     notice = reason;
     bypass = allowPlain;
@@ -273,6 +309,7 @@
   }
   async function open(draft) {
     if (link || !inScope()) return;
+    staleDrawer?.destroy();staleDrawer=null;
     const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
     const binding = {key, session:adapter.session(), href:location.href, draft};
     link = binding;
@@ -286,6 +323,7 @@
     try {
       const result = await chrome.runtime.sendMessage({type:'open',key});
       if (binding === link && !result?.opened) end(result?.error || '授权窗口未打开。', true);
+      else if(binding===link&&result?.surface==='drawer')showDrawer(binding);
     } catch { if (binding === link) end('扩展连接失败，请刷新页面。', true); }
   }
   async function deliver(binding, msg) {
@@ -395,8 +433,20 @@
     port.onMessage.addListener(msg => {
       if (!valid(binding)) return check();
       switch (msg.type) {
-        case 'visibility': binding.collapsed=msg.collapsed;paint(); break;
-        case 'attention': binding.step=state==='approval'?'等待你审批修改':'需要查看工作区';paint(); break;
+        case 'visibility':
+          if(Number.isSafeInteger(msg.visibilityId)&&msg.visibilityId<(binding.visibilityId||0))break;
+          binding.collapsed=msg.collapsed;
+          if(msg.collapsed)binding.drawer?.hide();
+          else if(binding.drawer)binding.drawer.show();
+          paint();break;
+        case 'ui': {
+          const drawer=ensureDrawer(binding);
+          if(drawer){drawer.receive(msg.message);if(!binding.collapsed)drawer.show();}
+          break;
+        }
+        case 'attention':
+          binding.step=state==='approval'?'等待你审批修改':'需要查看工作区';
+          if(binding.drawer&&!binding.collapsed)binding.drawer.show();paint();break;
         case 'progress': binding.step=msg.text;paint(); break;
         case 'send': deliver(binding, msg); break;
         case 'manual-transfer':
@@ -477,7 +527,7 @@
     }
     return true;
   });
-  addEventListener('pagehide', () => { stopped = true; end(''); });
+  addEventListener('pagehide', () => { stopped = true; end('');staleDrawer?.destroy();staleDrawer=null; });
   addEventListener('pageshow', () => { stopped = false; check(); });
   addEventListener('popstate', check);
   addEventListener('hashchange', check);

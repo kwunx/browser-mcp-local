@@ -3,201 +3,213 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
 const vm=require('node:vm');
-
-// Exercise the real entry modules with deterministic browser events. Native
-// chooser/OS permission behavior still requires the headed UOS acceptance run.
-function fixture(file,options={}) {
-  const sent=[],runtime=[],portSent=[],renders=[],timers=new Map(),events=[],runtimeListeners=[];
-  let nextTimer=0,channel,portListener,disconnectListener;
-  const focusedControls=[],lifecycle=new Map();
-  const node=()=>({addEventListener(){},prepend(){},append(){},focus(){},dataset:{}});
-  const chrome={runtime:{id:'fixture',getURL:name=>'chrome-extension://fixture/'+name,
-    getManifest:()=>({version:'1.3.3'}),onMessage:{addListener:fn=>runtimeListeners.push(fn)},
-    sendMessage:async message=>{runtime.push(message);return options.runtimeMessage?options.runtimeMessage(message):{focused:true};}},
-    tabs:{connect:()=>({postMessage:msg=>portSent.push(msg),onMessage:{addListener:fn=>portListener=fn},onDisconnect:{addListener:fn=>disconnectListener=fn}}),
-      getCurrent:async()=>({id:7,windowId:3}),update:async(id,change)=>{runtime.push({tab:id,...change});return {id,windowId:3};}},
-    windows:{getCurrent:async()=>({id:3}),update:async(id,change)=>runtime.push({window:id,...change})}};
-  class Channel {
-    constructor(){channel=this;}
-    postMessage(message){if(options.fail?.(message))throw Object.assign(Error('private /path/name'),{name:'DataCloneError'});sent.push(message);}
-    close(){}
-  }
-  const env={URLSearchParams,DOMException,Error,Promise,Map,Set,Object,JSON,Number,Date,
-    location:{hash:'#tab=1&key='+('a'.repeat(32))+'&surface=owner',pathname:'/'+file,replace(){}},
-    crypto:{randomUUID:()=> '00000000-0000-4000-8000-000000000001'},chrome,
-    document:{createElement:node,getElementById:node,querySelector:selector=>selector==='#workspace'?node():selector.startsWith('[data-action=')?{...node(),focus:()=>focusedControls.push(selector)}:null},
-    navigator:{},BroadcastChannel:Channel,addEventListener:(name,fn)=>lifecycle.set(name,fn),close(){},isSecureContext:true,
-    setTimeout:(fn,ms)=>{const id=++nextTimer;timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id),
-    setInterval:()=>++nextTimer,clearInterval(){},
-    diagnostics:{record:(stage,fields)=>events.push({stage,...fields}),snapshot:()=>({events:[...events]})},
-    render:(state,actions)=>renders.push({state:{...state},actions}),
-    validateSelection:handle=>{if(!handle || !['directory','file'].includes(handle.kind))throw Error('invalid selection');},
-    requestWrite:options.requestWrite|| (async()=>{}),ioError:error=>error,fatal:message=>Error(message),
-    Task:class{constructor(question){this.id='task';this.prompt=question;this.denied=new Set();}},Workspace:class{}
-  };
-  env.window=env;
-  const context=vm.createContext(env);
-  const source=fs.readFileSync(path.join(__dirname,'../harness-local/extension',file),'utf8').replace(/^import .*;\n/gm,'');
-  vm.runInContext(source,context,{filename:file});
-  const api={sent,runtime,portSent,renders,events,env,context,runtimeListeners,focusedControls,
-    lifecycle:name=>lifecycle.get(name)?.(),disconnect:()=>disconnectListener?.(),
-    receive:message=>channel.onmessage({data:message}),messageerror:()=>channel.onmessageerror(),
-    init:message=>portListener({type:'init',site:'Fixture',draft:'',composerKnown:true,...message}),
-    port:message=>portListener(message),run:code=>vm.runInContext(code,context),
-    tick:ms=>{for(const [id,item]of [...timers])if(item.ms===ms){timers.delete(id);item.fn();}},
-    get state(){return renders.at(-1)?.state;},get actions(){return renders.at(-1)?.actions;}};
-  if(file==='panel-view.js')api.receive({type:'state',state:{screen:'pick',site:'Fixture'},revision:1});
-  return api;
-}
-const directory=()=>({name:'project',kind:'directory',resolve(){}});
-const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};};
+const extension=path.join(__dirname,'../harness-local/extension');
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
+const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};};
 
-test('侧栏文件与目录都只请求现有运行页，不调用侧栏picker或自动确认',async()=>{
+// The actual owner module runs against controlled Chrome/document events.
+// Native OS picker behavior and trusted drawer clicks are covered separately.
+function fixture(options={}) {
+  const broadcast=[],portSent=[],runtime=[],renders=[],events=[],focusedControls=[],lifecycle=new Map();
+  let channel,portListener,disconnectListener,nextTimer=0,runCount=0;
+  const timers=new Map(),counts={permissions:0,queries:0,pickers:0,writes:0,rejected:0};
+  const scope={kind:'directory',name:'project',resolve(){},permission:options.permission||'prompt',
+    async queryPermission(){counts.queries++;return options.queryPermission?options.queryPermission(scope,counts.queries):scope.permission;}};
+  const node=()=>({addEventListener(){},prepend(){},append(){},focus(){},dataset:{}});
+  const chrome={runtime:{id:'fixture',getURL:name=>'chrome-extension://fixture/'+name,getManifest:()=>({version:'1.4.0'}),onMessage:{addListener(){}}},
+    tabs:{connect:()=>({postMessage:msg=>{if(options.failPort?.(msg))throw Error('disconnected');portSent.push(msg);},
+      onMessage:{addListener:fn=>portListener=fn},onDisconnect:{addListener:fn=>disconnectListener=fn}}),
+      getCurrent:async()=>({id:7,windowId:3}),update:async(id,change)=>{runtime.push({tab:id,...change});if(options.failFocus&&change.active)throw Error('closed');return {id,windowId:3};}},
+    windows:{getCurrent:async()=>({id:3}),update:async(id,change)=>runtime.push({window:id,...change})}};
+  class Channel{constructor(){channel=this;}postMessage(msg){if(options.failBroadcast?.(msg))throw new DOMException('private /path','DataCloneError');broadcast.push(msg);}close(){}}
+  class Task{
+    constructor(question){this.id='task-1';this.prompt=question;this.denied=new Set();this.running=false;}
+    async parse(raw){return raw;}
+    result(req,result,error){return JSON.stringify({requestId:req.requestId,result,error});}
+  }
+  class Workspace{
+    async run(tool,args,hooks){
+      runCount++;const approved=await hooks.approve({tool,path:args.path,before:'before',after:'after '+runCount});
+      if(!approved){counts.rejected++;return {rejected:true};}
+      if(options.beforeWrite)await options.beforeWrite();
+      counts.writes++;return {written:true};
+    }
+  }
+  const env={URLSearchParams,DOMException,Error,Promise,Map,Set,Object,JSON,Number,Date,chrome,
+    location:{hash:'#tab=1&key='+('a'.repeat(32))+'&doc=doc-1&surface=owner'},
+    document:{createElement:node,getElementById:node,querySelector:selector=>selector==='#workspace'?node():selector.startsWith('[data-action=')?{...node(),focus:()=>focusedControls.push(selector)}:null},
+    BroadcastChannel:Channel,addEventListener:(name,fn)=>lifecycle.set(name,fn),close(){},isSecureContext:true,
+    setTimeout:(fn,ms)=>{const id=++nextTimer;timers.set(id,{fn,ms});return id;},clearTimeout:id=>timers.delete(id),
+    diagnostics:{record:(stage,fields)=>events.push({stage,...fields}),snapshot:()=>({events:[...events]})},
+    render:(state,actions)=>renders.push({state:{...state},actions}),Task,Workspace,
+    validateSelection:handle=>{if(!handle||!['file','directory'].includes(handle.kind))throw Error('invalid selection');},
+    requestWrite:handle=>{counts.permissions++;handle.permission='granted';return options.requestWrite?options.requestWrite(handle):Promise.resolve();},
+    ioError:error=>error,fatal:message=>Object.assign(Error(message),{fatal:true})};
+  env.window=env;
+  env.showDirectoryPicker=async()=>{counts.pickers++;return scope;};
+  env.showOpenFilePicker=async()=>{counts.pickers++;return [scope];};
+  const context=vm.createContext(env);
+  const source=fs.readFileSync(path.join(extension,'popup.js'),'utf8').replace(/^import .*;\n/gm,'');
+  vm.runInContext(source,context,{filename:'popup.js'});
+  const api={env,scope,counts,options,broadcast,portSent,runtime,renders,events,focusedControls,
+    init:data=>portListener({type:'init',site:'Fixture',draft:'read hello.txt',composerKnown:true,...data}),
+    port:message=>portListener(message),remote:message=>portListener({type:'ui-action',message}),
+    legacy:message=>channel.onmessage({data:message}),lifecycle:name=>lifecycle.get(name)?.(),disconnect:()=>disconnectListener?.(),
+    run:code=>vm.runInContext(code,context),
+    get state(){return renders.at(-1)?.state;},get actions(){return renders.at(-1)?.actions;},
+    get messages(){return portSent.filter(x=>x.type==='ui').map(x=>x.message);},
+    get revision(){return this.messages.findLast(x=>x.type==='state')?.revision;},
+    get receipt(){return this.messages.findLast(x=>x.type==='action-result');}};
+  api.init();return api;
+}
+async function connected(options={}){
+  const f=fixture(options);await f.actions.pick('directory');f.actions.confirm();await flush();f.runtime.length=0;return f;
+}
+function request(id='r1'){return {requestId:id,tool:'local_edit',args:{path:'hello.txt'}};}
+async function pendingApproval(f,id='r1'){
+  f.port({type:'reply',task:'task-1',raw:request(id)});await flush();assert.equal(f.state.screen,'approval');
+}
+function assertMetadata(value){
+  if(!value||typeof value!=='object')return;
+  assert.equal(Object.hasOwn(value,'handle'),false,'port UI messages never contain a filesystem handle');
+  assert.equal(typeof value.queryPermission,'undefined');assert.equal(typeof value.requestPermission,'undefined');
+  for(const child of Object.values(value))assertMetadata(child);
+}
+
+function worker(existing){
+  const created=[],messages=[],listeners=[],native=[];
+  const env={URLSearchParams,Number,importScripts(){},WorkspaceSite:{allowed:url=>url?.startsWith('https://chatgpt.com/')},
+    chrome:{runtime:{id:'fixture',getURL:name=>'chrome-extension://fixture/'+name,onMessage:{addListener:fn=>listeners.push(fn)},
+      sendMessage:async msg=>{messages.push(msg);return existing;}},
+      tabs:{create:async msg=>{created.push(msg);return {id:7};}},
+      sidePanel:{open:()=>native.push('open'),setOptions:()=>native.push('options')},windows:{create:()=>native.push('window')}}};
+  vm.runInNewContext(fs.readFileSync(path.join(extension,'worker.js'),'utf8'),env);
+  return {created,messages,native,async send(message,sender={id:'fixture',tab:{id:1,windowId:3},frameId:0,documentId:'doc-1',url:'https://chatgpt.com/c/fixture'}){
+    let result;const accepted=listeners[0](message,sender,value=>result=value);await flush();return {accepted,result};}};
+}
+
+test('manifest injects the drawer without native-panel permissions, iframe or exposed resources',()=>{
+  const manifest=JSON.parse(fs.readFileSync(path.join(extension,'manifest.json'),'utf8'));
+  assert.equal(manifest.version,'1.4.0');assert.equal(manifest.side_panel,undefined);
+  assert.equal(manifest.permissions?.includes('sidePanel')||false,false);assert.equal(manifest.web_accessible_resources,undefined);assert.equal(manifest.host_permissions,undefined);
+  assert.deepEqual(manifest.content_scripts[0].js,['sites.js','adapter.js','view-core.js','view-styles.js','drawer.js','content.js']);
+  assert.match(manifest.content_security_policy.extension_pages,/frame-ancestors 'none'/);
+});
+
+test('worker opens one inactive owner, returns drawer and never invokes native side panels or new windows',async()=>{
+  const f=worker();const {result}=await f.send({type:'open',key:'a'.repeat(32)});
+  assert.equal(result.opened,true);assert.equal(result.surface,'drawer');assert.equal(f.created.length,1);assert.equal(f.created[0].active,false);
+  const params=new URL(f.created[0].url).hash;assert.match(params,/surface=owner/);assert.match(params,/doc=doc-1/);assert.equal(f.native.length,0);
+  const asleep=worker({type:'workspace',chatTabId:1,documentId:'doc-1',key:'a'.repeat(32)});
+  const reveal=await asleep.send({type:'reveal',key:'a'.repeat(32)});
+  assert.equal(reveal.result.surface,'drawer');assert.equal(asleep.created.length,0);assert.equal(asleep.native.length,0);
+  const disconnected=worker();assert.ok((await disconnected.send({type:'reveal',key:'a'.repeat(32)})).result.error);
+  assert.equal(disconnected.created.length,0,'reveal cannot recreate a disconnected workspace');
+});
+
+test('worker rejects other chat/document grants, invalid keys and subframes without creating an owner',async()=>{
+  const f=worker({type:'workspace',chatTabId:1,documentId:'old-document',key:'a'.repeat(32)});
+  const wrong=await f.send({type:'open',key:'a'.repeat(32)});assert.ok(wrong.result.error);assert.equal(f.created.length,0);
+  for(const message of [{type:'open',key:'invalid'},{type:'reveal'}])assert.equal((await f.send(message)).accepted,undefined);
+  assert.equal((await f.send({type:'open',key:'a'.repeat(32)},{id:'fixture',tab:{id:1},frameId:1,url:'https://chatgpt.com/c/fixture'})).accepted,undefined);
+  assert.equal(f.created.length,0);assert.equal(f.native.length,0);
+});
+
+test('owner publishes metadata via the existing document port; hello/bye preserve a hidden live drawer',async()=>{
+  const f=fixture();await flush();assert.equal(f.messages.findLast(x=>x.type==='state').state.screen,'pick');
+  const revision=f.revision;f.remote({type:'bye'});f.remote({type:'hello'});await flush();
+  assert.equal(f.revision,revision);assert.equal(f.portSent.findLast(x=>x.type==='visibility').collapsed,false);
+  assert.ok(f.portSent.some(x=>x.type==='visibility'&&x.collapsed));assert.equal(f.runtime.some(x=>x.active),false);
+  for(const message of f.messages)assertMetadata(message);
+});
+
+test('remote open-picker prepares the existing owner; only its next explicit click selects and confirms',async()=>{
   for(const kind of ['file','directory']) {
-    const f=fixture('panel-view.js');let picks=0;
-    f.env.showDirectoryPicker=()=>{picks++;throw Error('side picker forbidden');};
-    f.env.showOpenFilePicker=()=>{picks++;throw Error('side picker forbidden');};
-    await f.actions.pick(kind);
-    assert.equal(picks,0);assert.equal(f.runtime.length,1);assert.equal(f.runtime[0].type,'focus-owner');
-    assert.deepEqual(JSON.parse(JSON.stringify(f.runtime[0].selection)),{kind,revision:1});
-    assert.equal(f.sent.some(x=>x.type==='picked'||x.action==='confirm'),false);
-    assert.match(f.state.message||f.state.selectionNotice||'',/授权页|运行页/);
+    const f=fixture();await flush();f.runtime.length=0;
+    f.remote({type:'action',action:'pick',value:kind,revision:f.revision,operationId:'forbidden'});await flush();
+    assert.equal(f.receipt.status,'error');assert.equal(f.counts.pickers,0);
+    f.remote({type:'open-picker',kind,revision:f.revision,operationId:'choose'});await flush();
+    assert.equal(f.receipt.status,'accepted');assert.equal(f.state.selectionKind,kind);assert.equal(f.counts.pickers,0);
+    assert.ok(f.runtime.some(x=>x.tab===7&&x.active));assert.ok(f.focusedControls.some(x=>x.includes('pick-'+kind)));
+    assert.equal(f.portSent.some(x=>x.type==='send'),false);
+    await f.actions.pick(kind);assert.equal(f.state.screen,'confirm');assert.equal(f.portSent.some(x=>x.type==='send'),false);
+    f.actions.confirm();await flush();assert.equal(f.portSent.filter(x=>x.type==='send').length,1);assert.ok(f.runtime.some(x=>x.tab===1&&x.active));
+    for(const message of f.messages)assertMetadata(message);
   }
 });
 
-test('侧栏运行页请求失败或8秒超时有提示，不重试也不调用picker',async()=>{
-  const failed=fixture('panel-view.js',{runtimeMessage:async()=>{throw new Error('private /path');}});
-  await failed.actions.pick('directory');assert.match(failed.state.message||'',/授权页|运行页/);
-  assert.equal(failed.runtime.length,1);assert.equal(JSON.stringify(failed.events).includes('/path'),false);
-  const pending=deferred();const f=fixture('panel-view.js',{runtimeMessage:()=>pending.promise});
-  const picking=f.actions.pick('file');f.tick(8000);await picking;
-  assert.ok(f.state.message||f.state.selectionNotice);assert.ok(f.events.some(x=>x.status==='timeout'));
-  f.tick(8000);assert.equal(f.runtime.length,1);assert.equal(f.sent.some(x=>x.type==='picked'||x.action==='confirm'),false);
-  pending.resolve({focused:true});await flush();assert.equal(f.runtime.length,1);
-});
-
-test('侧栏转运行页期间失联，迟到响应不能覆盖断开界面',async()=>{
-  const pending=deferred();const f=fixture('panel-view.js',{runtimeMessage:()=>pending.promise});
-  const picking=f.actions.pick('directory');
-  f.receive({type:'closed'});pending.resolve({focused:true});await picking;
-  assert.equal(f.state.screen,'disconnected');assert.match(f.state.message,/断开/);
-  assert.equal(f.sent.some(x=>x.action==='confirm'),false);
-});
-
-test('侧栏打开运行页仍为focus-only，手动JSON保持原文且失败不自动重试',async()=>{
-  const f=fixture('panel-view.js');await f.actions.openOwner();
-  assert.equal(f.runtime[0].type,'focus-owner');assert.equal(Object.hasOwn(f.runtime[0],'selection'),false);
-  f.messageerror();assert.match(f.state.message,/未能接收/);
-  f.receive({type:'state',state:{screen:'manual',needsQuestion:false},revision:2});
-  const raw='{"tool":"local_read","args":{"path":"hello.txt"}}\n';f.actions.manual(raw);
-  const action=f.sent.find(x=>x.action==='manual');assert.equal(action.value,raw);
-  f.receive({type:'action-result',operationId:action.operationId,status:'stale',message:'该请求未执行',revision:3});
-  assert.match(f.state.message,/未执行/);f.tick(8000);assert.equal(f.sent.filter(x=>x.action==='manual').length,1);
-});
-
-test('普通运行页入口超时明确提示且不重试，失联后迟到响应不覆盖界面',async()=>{
-  const waiting=deferred();const f=fixture('panel-view.js',{runtimeMessage:()=>waiting.promise});
-  const opening=f.actions.openOwner();f.tick(8000);await opening;
-  assert.match(f.state.message,/未能确认运行页/);assert.match(f.state.message,/不会自动重试/);
-  assert.equal(f.events.filter(x=>x.status==='timeout').length,1);
-  assert.equal(f.runtime.length,1);assert.equal(Object.hasOwn(f.runtime[0],'selection'),false);
-  const timeoutMessage=f.state.message;waiting.resolve({focused:true});await flush();f.tick(8000);
-  assert.equal(f.state.message,timeoutMessage);assert.equal(f.runtime.length,1);
-  const late=deferred();const g=fixture('panel-view.js',{runtimeMessage:()=>late.promise});
-  const other=g.actions.openOwner();g.receive({type:'closed'});
-  const disconnectedMessage=g.state.message;late.resolve({focused:true});await other;g.tick(8000);
-  assert.equal(g.state.screen,'disconnected');assert.equal(g.state.message,disconnectedMessage);
-  assert.equal(g.runtime.length,1);assert.equal(g.sent.some(x=>x.action==='confirm'||x.type==='picked'),false);
-});
-
-test('侧栏写审批缺句柄时不批准，权限授予后revision变化也不批准',async()=>{
-  const permission=deferred();let calls=0;
-  const f=fixture('panel-view.js',{requestWrite:()=>{calls++;return permission.promise;}});
-  f.receive({type:'state',state:{screen:'approval'},revision:2});await f.actions.approve();
-  assert.equal(calls,0);assert.match(f.state.message,/运行页/);
-  f.receive({type:'approval-handle',handle:directory(),revision:2});const approval=f.actions.approve();assert.equal(calls,1);
-  assert.equal(f.sent.some(x=>x.action==='approve'),false);
-  f.receive({type:'state',state:{screen:'approval'},revision:3});permission.resolve();await approval;
-  assert.equal(f.sent.some(x=>x.action==='approve'),false);assert.match(f.state.message,/审批已变化/);
-});
-
-test('侧栏写权限由点击先请求，随后才发批准消息',async()=>{
-  let permission=false;
-  const f=fixture('panel-view.js',{requestWrite:async()=>{permission=true;}});
-  f.receive({type:'state',state:{screen:'approval'},revision:2});
-  f.receive({type:'approval-handle',handle:directory(),revision:2});
-  const approval=f.actions.approve();assert.equal(permission,true);assert.equal(f.sent.some(x=>x.action==='approve'),false);
-  await approval;assert.equal(f.sent.filter(x=>x.action==='approve').length,1);
-});
-
-test('运行页转入只给选择提示，用户再次点击才picker，确认后仅发一次并返回原chat',async()=>{
-  const f=fixture('popup.js',{fail:msg=>!!msg.handle});f.init({draft:'read hello.txt'});await flush();
-  let picks=0;f.env.showDirectoryPicker=async()=>{picks++;return directory();};
-  const revision=f.sent.findLast(x=>x.type==='state').revision;let result;
-  f.runtimeListeners[0]({type:'focus-workspace',key:'a'.repeat(32),selection:{kind:'directory',revision}},{id:'fixture'},value=>result=value);
-  await flush();assert.equal(result.focused,true);assert.equal(f.state.screen,'pick');assert.equal(f.state.selectionKind,'directory');
-  assert.equal(picks,0);assert.equal(f.portSent.some(x=>x.type==='send'),false);
-  assert.ok(f.focusedControls.some(x=>x.includes('pick-directory')));
-  await f.actions.pick('directory');assert.equal(picks,1);assert.equal(f.state.screen,'confirm');
+test('stale revisions, invalid picker kinds and non-pick state cannot reset or expand the grant',async()=>{
+  const f=fixture();await flush();f.runtime.length=0;
+  f.remote({type:'open-picker',kind:'directory',revision:0,operationId:'old'});await flush();assert.equal(f.receipt.status,'stale');
+  f.remote({type:'open-picker',kind:'other',revision:f.revision,operationId:'invalid'});await flush();assert.equal(f.receipt.status,'stale');
+  await f.actions.pick('directory');const revision=f.revision;
+  f.remote({type:'open-picker',kind:'file',revision,operationId:'wrong-screen'});await flush();
+  assert.equal(f.receipt.status,'stale');assert.equal(f.state.screen,'confirm');assert.equal(f.counts.pickers,1);
   assert.equal(f.portSent.some(x=>x.type==='send'),false);
-  assert.equal(f.sent.filter(x=>x.type==='state').some(x=>Object.hasOwn(x,'handle')),false);
-  f.actions.confirm();await flush();assert.equal(f.portSent.filter(x=>x.type==='send').length,1);
-  assert.ok(f.runtime.some(x=>x.tab===1&&x.active===true),'confirm returns to original chat tab');
-  f.run("show('approval','',{proposal:{tool:'local_edit'}})");
-  assert.equal(f.state.screen,'approval');assert.ok(f.sent.find(x=>x.type==='handle-unavailable'));
 });
 
-test('运行页拒绝过期revision/错误key/非选择界面的转入请求，不自动重置授权',async()=>{
-  const f=fixture('popup.js');f.init();await flush();f.runtime.length=0;
-  const callback=f.runtimeListeners[0];let result;
-  callback({type:'focus-workspace',key:'a'.repeat(32),selection:{kind:'directory',revision:0}},{id:'fixture'},value=>result=value);
-  await flush();assert.equal(result.focused,false);assert.equal(f.runtime.some(x=>x.active),false);assert.equal(f.state.screen,'pick');
-  let wrongKey=false;callback({type:'focus-workspace',key:'b'.repeat(32),selection:{kind:'file',revision:1}},{id:'fixture'},()=>wrongKey=true);
-  await flush();assert.equal(wrongKey,false);
-  f.run("show('confirm','',{name:'existing',kind:'directory'})");const current=f.sent.findLast(x=>x.type==='state').revision;
-  callback({type:'focus-workspace',key:'a'.repeat(32),selection:{kind:'file',revision:current}},{id:'fixture'},value=>result=value);
-  await flush();assert.equal(result.focused,false);assert.equal(f.state.screen,'confirm');assert.equal(f.portSent.some(x=>x.type==='send'),false);
+test('ordinary open-owner is focus-only and focus failure has an explicit operation receipt',async()=>{
+  const f=fixture();await flush();f.runtime.length=0;
+  f.remote({type:'open-owner',revision:f.revision,operationId:'focus'});await flush();assert.equal(f.receipt.status,'accepted');
+  assert.equal(f.counts.pickers,0);assert.equal(f.state.screen,'pick');assert.equal(f.portSent.some(x=>x.type==='send'),false);
+  f.options.failFocus=true;f.remote({type:'open-owner',revision:f.revision,operationId:'fail'});await flush();
+  assert.equal(f.receipt.operationId,'fail');assert.equal(f.receipt.status,'error');
 });
 
-test('运行页取消选择有提示，选择期间revision变化或失联不接受迟到结果',async()=>{
-  const f=fixture('popup.js');f.init({draft:'read hello.txt'});
-  f.env.showDirectoryPicker=async()=>{throw new DOMException('private /path','AbortError');};
-  await f.actions.pick('directory');assert.equal(f.state.screen,'pick');assert.match(f.state.message,/尚未建立连接/);assert.ok(f.events.some(x=>x.status==='cancelled'));
-  const choice=deferred();let invoked=false;f.env.showDirectoryPicker=()=>{invoked=true;return choice.promise;};
-  const picking=f.actions.pick('directory');assert.equal(invoked,true,'native picker starts before the handler yields');
-  f.port({type:'replace'});choice.resolve(directory());await picking;
-  assert.equal(f.state.screen,'pick');assert.equal(f.portSent.some(x=>x.type==='send'),false);
-  const late=deferred();f.env.showDirectoryPicker=()=>late.promise;const other=f.actions.pick('directory');
-  f.disconnect();late.resolve(directory());await other;
-  assert.equal(f.state.screen,'disconnected');assert.equal(f.portSent.some(x=>x.type==='send'),false);
+test('approval checks write permission without requesting it; focus-approval never approves or writes',async()=>{
+  const f=await connected();await pendingApproval(f);
+  assert.equal(f.state.requiresWriteGrant,true);assert.equal(f.counts.permissions,0);assert.equal(f.counts.writes,0);
+  f.remote({type:'focus-approval',revision:f.revision,operationId:'permission-page'});await flush();
+  assert.equal(f.receipt.status,'accepted');assert.ok(f.runtime.some(x=>x.tab===7&&x.active));
+  assert.equal(f.counts.permissions,0);assert.equal(f.counts.writes,0);
+  f.actions.approve();assert.equal(f.counts.permissions,1,'requestPermission starts directly in the owner click');
+  await flush();assert.equal(f.counts.writes,1);assert.ok(f.runtime.some(x=>x.tab===1&&x.active),'return occurs after the approved operation');
+  for(const message of f.messages)assertMetadata(message);
 });
 
-test('运行页关闭广播失效，已选范围不能在关闭后确认',async()=>{
-  const f=fixture('popup.js');f.init({draft:'read hello.txt'});f.env.showDirectoryPicker=async()=>directory();
-  await f.actions.pick('directory');assert.equal(f.state.screen,'confirm');
-  f.lifecycle('pagehide');assert.ok(f.sent.some(x=>x.type==='closed'));
-  f.actions.confirm();assert.equal(f.portSent.some(x=>x.type==='send'),false);
+test('remote approve without existing write permission redirects to owner and cannot request or write',async()=>{
+  const f=await connected();await pendingApproval(f);
+  f.remote({type:'action',action:'approve',revision:f.revision,operationId:'approve'});await flush();
+  assert.equal(f.receipt.status,'accepted');assert.equal(f.state.requiresWriteGrant,true);
+  assert.equal(f.counts.permissions,0);assert.equal(f.counts.writes,0);assert.ok(f.runtime.some(x=>x.tab===7&&x.active));
+  f.actions.reject();await flush();assert.equal(f.counts.rejected,1);assert.equal(f.counts.writes,0);assert.equal(f.counts.permissions,0);
+  assert.ok(f.runtime.some(x=>x.tab===1&&x.active));
 });
 
-test('运行页拒绝过期操作，接收失败仍保留手动请求',()=>{
-  const f=fixture('popup.js');f.init();
-  f.receive({type:'action',action:'manual',operationId:'old:2',value:'private',revision:0});
-  assert.equal(f.sent.findLast(x=>x.type==='action-result').status,'stale');
-  f.run("show('manual','',{requestDraft:'{\"tool\":\"local_read\"}'})");f.messageerror();
-  assert.equal(f.state.requestDraft,'{"tool":"local_read"}');assert.match(f.state.message,/未能传到/);
+test('existing write permission still requires a separate explicit approval for every operation',async()=>{
+  const gate=deferred();const f=await connected({permission:'granted',beforeWrite:()=>gate.promise});await pendingApproval(f);
+  assert.equal(f.state.requiresWriteGrant,false);assert.equal(f.counts.writes,0);
+  f.remote({type:'focus-approval',revision:f.revision,operationId:'focus'});await flush();f.runtime.length=0;
+  const oldRevision=f.revision;
+  f.remote({type:'action',action:'approve',revision:oldRevision,operationId:'first'});await flush();
+  assert.equal(f.counts.permissions,0);assert.equal(f.counts.writes,0);assert.equal(f.runtime.some(x=>x.tab===1&&x.active),false,'do not return before the write completes');
+  gate.resolve();await flush();assert.equal(f.counts.writes,1);assert.ok(f.runtime.some(x=>x.tab===1&&x.active));
+  await pendingApproval(f,'r2');assert.equal(f.counts.writes,1,'stored write permission does not authorize the next edit');
+  f.remote({type:'action',action:'approve',revision:oldRevision,operationId:'stale'});await flush();assert.equal(f.receipt.status,'stale');assert.equal(f.counts.writes,1);
+  f.remote({type:'action',action:'reject',revision:f.revision,operationId:'reject'});await flush();assert.equal(f.counts.rejected,1);assert.equal(f.counts.writes,1);
 });
 
-test('运行页聚焦只激活已有tab，worker不创建工作区或执行授权',async()=>{
-  const f=fixture('popup.js');f.init();await flush();f.runtime.length=0;
-  const callback=f.runtimeListeners[0];let result;
-  callback({type:'focus-workspace',key:'a'.repeat(32)},{id:'fixture'},value=>result=value);await flush();
-  assert.equal(result.focused,true);assert.deepEqual(f.runtime.map(x=>x.tab||x.window),[7,3]);
-  assert.equal(f.portSent.some(x=>x.type==='send'),false);assert.equal(f.state.screen,'pick');
-  const listeners=[],messages=[],created=[];
-  const env={importScripts(){},URLSearchParams,chrome:{runtime:{id:'fixture',getURL:name=>'chrome-extension://fixture/'+name,
-    onMessage:{addListener:fn=>listeners.push(fn)},sendMessage:async msg=>{messages.push(msg);return {focused:true};}},tabs:{create:msg=>created.push(msg)}}};
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../harness-local/extension/worker.js'),'utf8'),env);
-  let answer;listeners[0]({type:'focus-owner',key:'a'.repeat(32),selection:{kind:'file',revision:4}},{id:'fixture',url:'chrome-extension://fixture/panel-view.html#key='+('a'.repeat(32))},value=>answer=value);
-  await flush();assert.equal(answer.focused,true);assert.equal(messages.length,1);assert.equal(messages[0].type,'focus-workspace');assert.deepEqual(JSON.parse(JSON.stringify(messages[0].selection)),{kind:'file',revision:4});assert.equal(created.length,0);
+test('an async permission query cannot approve a replaced task or revive an old reply',async()=>{
+  const query=deferred();const f=await connected({permission:'granted',queryPermission:(scope,count)=>count===2?query.promise:'granted'});await pendingApproval(f);
+  f.remote({type:'action',action:'approve',revision:f.revision,operationId:'waiting'});
+  f.port({type:'replace'});query.resolve('granted');await flush();
+  assert.equal(f.receipt.status,'stale');assert.equal(f.state.screen,'pick');assert.equal(f.counts.writes,0);assert.equal(f.counts.permissions,0);
+  f.port({type:'reply',task:'task-1',raw:request('old')});await flush();assert.equal(f.counts.writes,0);
+});
+
+test('remote manual draft/JSON stays verbatim; legacy BC and page-port use the same revision checks',async()=>{
+  const f=await connected();f.run("show('manual','',{requestDraft:''});manual=true");
+  const raw='{"requestId":"r1","tool":"local_edit","args":{"path":"hello.txt"}}\n';
+  f.remote({type:'draft',revision:f.revision,value:raw});assert.equal(f.run('latestUI.requestDraft'),raw);
+  f.legacy({type:'action',action:'manualOnly',revision:0,operationId:'legacy-stale',value:raw});await flush();assert.equal(f.receipt.status,'stale');
+  f.remote({type:'action',action:'manualOnly',revision:f.revision,operationId:'manual',value:'broken request'});await flush();
+  assert.equal(f.receipt.status,'accepted');assert.equal(f.portSent.filter(x=>x.type==='send').length,1,'manual work does not automatically send a new prompt');
+});
+
+test('owner closure publishes port ui.closed and invalidates selected scope, approval and late messages',async()=>{
+  const f=fixture();await f.actions.pick('directory');const revision=f.revision;
+  f.lifecycle('pagehide');assert.ok(f.messages.some(x=>x.type==='closed'));f.actions.confirm();
+  f.remote({type:'action',action:'confirm',revision,operationId:'late'});await flush();assert.equal(f.receipt.status,'stale');
+  assert.equal(f.portSent.some(x=>x.type==='send'),false);f.remote({type:'hello'});await flush();
+  assert.equal(f.messages.at(-1).type,'closed');for(const message of f.messages)assertMetadata(message);
 });
