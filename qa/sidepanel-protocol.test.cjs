@@ -90,7 +90,7 @@ function worker(existing){
 
 test('manifest injects the drawer without native-panel permissions, iframe or exposed resources',()=>{
   const manifest=JSON.parse(fs.readFileSync(path.join(extension,'manifest.json'),'utf8'));
-  assert.equal(manifest.version,'1.4.0');assert.equal(manifest.side_panel,undefined);
+  assert.equal(manifest.manifest_version,3);assert.equal(manifest.side_panel,undefined);
   assert.equal(manifest.permissions?.includes('sidePanel')||false,false);assert.equal(manifest.web_accessible_resources,undefined);assert.equal(manifest.host_permissions,undefined);
   assert.deepEqual(manifest.content_scripts[0].js,['sites.js','adapter.js','view-core.js','view-styles.js','drawer.js','content.js']);
   assert.match(manifest.content_security_policy.extension_pages,/frame-ancestors 'none'/);
