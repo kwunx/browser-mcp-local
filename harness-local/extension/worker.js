@@ -4,10 +4,14 @@ let opening = false, panelRequest = null;
 chrome.runtime.onMessage.addListener((msg,sender,respond)=>{
   if(msg?.type==='focus-owner' && sender.id===chrome.runtime.id && !sender.tab &&
     sender.url?.split('#')[0]===chrome.runtime.getURL('panel-view.html') && /^[a-f0-9]{32}$/.test(msg.key)) {
-    // This path only focuses the existing owner. It never creates a workspace,
-    // opens a picker, confirms a grant, or resends a conversation message.
-    chrome.runtime.sendMessage({type:'focus-workspace',key:msg.key}).then(
-      result=>respond({focused:result?.focused===true}),()=>respond({focused:false})
+    const selection=msg.selection;
+    if(selection!==undefined&&(!selection||!['file','directory'].includes(selection.kind)||!Number.isSafeInteger(selection.revision)||selection.revision<1)) {
+      respond({focused:false,stale:true});return;
+    }
+    // Focus the existing owner. A selection request prepares its controls;
+    // the native chooser still requires a fresh click inside that top-level page.
+    chrome.runtime.sendMessage({type:'focus-workspace',key:msg.key,...(selection?{selection:{kind:selection.kind,revision:selection.revision}}:{})}).then(
+      result=>respond({focused:result?.focused===true,stale:result?.stale===true}),()=>respond({focused:false})
     );return true;
   }
   if(msg?.type==='collapse-panel' && sender.id===chrome.runtime.id && !sender.tab && sender.url?.split('#')[0]===chrome.runtime.getURL('panel-view.html')) {

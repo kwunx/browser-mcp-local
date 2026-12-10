@@ -34,28 +34,49 @@ test('原生侧栏与悬浮球：拖动、后台执行与审批恢复 · '+kind,
   const evaluate=async expression=>{const result=await command('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true,userGesture:true});if(result.exceptionDetails)throw Error(JSON.stringify(result.exceptionDetails));return result.result.value;};
   for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('[data-action=pick-file]')"))break;await page.waitForTimeout(100);}
   assert.equal(context.pages().length,before+1,'one inactive extension owner tab, no popup');
-  if(kind==='directory') {
-    await evaluate("window.showDirectoryPicker=async()=>{throw new DOMException('cancelled','AbortError')};document.querySelector('[data-action=pick-directory]').click()");
-    for(let i=0;i<30;i++){if(await evaluate("document.body.innerText.includes('浏览器取消了选择')"))break;await page.waitForTimeout(50);}
-    assert.equal(await evaluate("document.body.innerText.includes('浏览器取消了选择')"),true,'native panel renders a cancelled picker notice');
-    await evaluate("window.showDirectoryPicker=()=>new Promise(()=>{});document.querySelector('[data-action=pick-directory]').click()");
-    assert.equal(await evaluate("document.body.innerText.includes('等待浏览器')"),true,'native panel renders an outstanding picker stage');
-    assert.equal(await evaluate("document.querySelector('[data-action=open-owner]').disabled"),false,'fallback remains clickable while picker is pending');
-    await evaluate("document.querySelector('[data-action=open-owner]').click()");
-    const runningOwner=context.pages().find(p=>p.url().includes('/index.html#'));
-    await runningOwner.waitForFunction(async()=> (await chrome.tabs.getCurrent()).active);
-    assert.equal(context.pages().length,before+1,'fallback only focuses the existing owner');
-    assert.equal(await page.evaluate(()=>sent.length),0,'fallback never confirms access or sends the pending question');
-    assert.ok(await runningOwner.locator('[data-action=pick-directory]').count(),'owner awaits a separate user selection');
-    await page.bringToFront();
-  }
-  await evaluate(`(async()=>{let root=await navigator.storage.getDirectory();if('${kind}'==='directory')root=await root.getDirectoryHandle('companion-demo',{create:true});const file=await root.getFileHandle('panel.txt',{create:true});const stream=await file.createWritable();await stream.write('native sidebar file');await stream.close();window.showOpenFilePicker=async()=>[file];window.showDirectoryPicker=async()=>root;document.querySelector('[data-action=pick-${kind}]').click()})()`);
-  for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('[data-action=confirm]')"))break;await page.waitForTimeout(100);}
-  await evaluate("document.querySelector('[data-action=confirm]').click()");
-  try { await page.waitForFunction(()=>sent.length===1); } catch(e) { console.log('PANEL',await evaluate('document.body.innerText')); console.log('CHAT',await page.locator('textarea').inputValue()); throw e; }
-  // Hiding the native panel must destroy only the view, never the owner.
   const owner=context.pages().find(p=>p.url().includes('/index.html#'));
   assert.ok(owner);
+  await owner.evaluate(async kind=>{
+    let root=await navigator.storage.getDirectory();
+    if(kind==='directory')root=await root.getDirectoryHandle('companion-demo',{create:true});
+    const file=await root.getFileHandle('panel.txt',{create:true});const stream=await file.createWritable();
+    await stream.write('native sidebar file');await stream.close();
+    window.__pickerCalls=0;window.__pickerGestures=[];window.__cancelNextPick=true;
+    const pick=()=>{
+      window.__pickerCalls++;window.__pickerGestures.push(navigator.userActivation?.isActive===true);
+      if(window.__cancelNextPick){window.__cancelNextPick=false;throw new DOMException('cancelled','AbortError');}
+    };
+    window.showOpenFilePicker=async()=>{pick();return [file];};
+    window.showDirectoryPicker=async()=>{pick();return root;};
+  },kind);
+  // Even when the native picker API exists, the side panel only transfers
+  // selection intent. A fresh trusted click in the top-level owner opens it.
+  await evaluate("window.__sidePickerCalls=0;window.showOpenFilePicker=window.showDirectoryPicker=()=>{window.__sidePickerCalls++;throw new Error('side picker forbidden')}");
+  await evaluate(`document.querySelector('[data-action=pick-${kind}]').click()`);
+  await owner.waitForFunction(async()=> (await chrome.tabs.getCurrent()).active);
+  assert.equal(await owner.evaluate(()=>window.__pickerCalls),0,'focusing owner never opens a native picker');
+  assert.equal(await evaluate('window.__sidePickerCalls'),0,'side panel never calls its native picker');
+  assert.equal(context.pages().length,before+1,'selection focuses the existing owner without another tab or popup');
+  assert.equal(await page.evaluate(()=>sent.length),0,'selection intent never confirms access or sends the pending question');
+  assert.equal(await owner.evaluate(()=>document.activeElement?.dataset.action),'pick-'+kind,'requested owner control receives focus');
+  await owner.locator('[data-action=pick-'+kind+']').click();
+  await owner.waitForFunction(()=>document.body.innerText.includes('尚未建立连接'));
+  assert.equal(await owner.locator('[data-action=confirm]').count(),0,'cancelled owner picker does not enter confirmation');
+  assert.equal(await page.evaluate(()=>sent.length),0,'cancelling owner picker does not send anything');
+  await owner.locator('[data-action=pick-'+kind+']').click();
+  await owner.locator('[data-action=confirm]').waitFor();
+  for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('[data-action=confirm]')"))break;await page.waitForTimeout(100);}
+  assert.equal(await evaluate("!!document.querySelector('[data-action=confirm]')"),true,'owner confirmation synchronizes to native panel');
+  assert.equal(await page.evaluate(()=>sent.length),0,'successful picker still awaits explicit confirmation');
+  assert.deepEqual(await owner.evaluate(()=>window.__pickerGestures),[true,true],'owner native pickers retain direct user activation');
+  await owner.locator('[data-action=confirm]').click();
+  try { await page.waitForFunction(()=>sent.length===1); } catch(e) { console.log('PANEL',await evaluate('document.body.innerText')); console.log('CHAT',await page.locator('textarea').inputValue()); throw e; }
+  await page.waitForFunction(()=>document.visibilityState==='visible');
+  assert.equal(await owner.evaluate(async()=> (await chrome.tabs.getCurrent()).active),false,'explicit confirmation returns to the original chat');
+  assert.ok(context.pages().includes(owner),'confirmation retains owner to maintain the connection');
+  for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('[data-action=disconnect]')"))break;await page.waitForTimeout(100);}
+  assert.equal(await evaluate("!!document.querySelector('[data-action=disconnect]')"),true,'native panel stays synchronized after owner confirmation');
+  // Hiding the native panel must destroy only the view, never the owner.
   await evaluate("document.querySelector('[data-action=collapse]').click()");
   await page.waitForTimeout(250);
   const chatCDP=await context.newCDPSession(page);
@@ -124,6 +145,10 @@ test('原生侧栏与悬浮球：拖动、后台执行与审批恢复 · '+kind,
   let reconnected=false;
   for(let i=0;i<50;i++){if(await evaluate("!!document.querySelector('[data-action=pick-file]')")){reconnected=true;break;}await page.waitForTimeout(100);}
   assert.ok(reconnected,'disconnect then reconnect must reuse native sidebar');
+  const reopenedOwner=context.pages().find(p=>p.url().includes('/index.html#'));
+  assert.ok(reopenedOwner);await reopenedOwner.close();
+  for(let i=0;i<30;i++){if(await evaluate("document.body.innerText.includes('连接已断开')"))break;await page.waitForTimeout(100);}
+  assert.equal(await evaluate("document.body.innerText.includes('连接已断开')"),true,'closing the owner tab visibly invalidates the native panel');
   const worker=context.serviceWorkers()[0];
   assert.equal(await worker.evaluate(async()=> (await chrome.windows.getAll()).length),1);
 });

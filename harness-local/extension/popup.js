@@ -16,7 +16,7 @@ const labels = {
 let selected, root, task, pending, draft = '', screen, transfer = '', manual = false;
 let transferId=0, transferKind='', delivery='ready';
 let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
-let pageDiagnostics = {}, site = 'AI 网页', manualReason = '', ownerPicking = false;
+let pageDiagnostics = {}, site = 'AI 网页', manualReason = '', ownerPicking = false, returnAfterGrant=false;
 const checks = new Map();
 const side = params.get('surface') === 'owner';
 const ui = new BroadcastChannel('workspace-ui-'+params.get('key'));
@@ -91,7 +91,21 @@ async function returnToChat() {
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if(closed || sender.id!==chrome.runtime.id || sender.tab)return;
   if(message?.type==='focus-workspace' && message.key===params.get('key')) {
-    focusOwner().then(()=>respond({focused:true}),()=>respond({focused:false}));return true;
+    const selection=message.selection;
+    if(selection!==undefined) {
+      if(!selection||!['file','directory'].includes(selection.kind)||!Number.isSafeInteger(selection.revision)||
+        screen!=='pick'||ownerPicking||selection.revision!==uiRevision) {
+        respond({focused:false,stale:true});return;
+      }
+      returnAfterGrant=true;
+      show('pick','请在此页点击“'+(selection.kind==='directory'?'选择文件夹':'选择文件')+'”，选择后核对访问范围并确认。',
+        {selectionKind:selection.kind,selectionNotice:'为兼容侧栏的文件选择限制，在此授权页完成选择；确认后将返回原对话。'});
+    }
+    focusOwner().then(()=>{
+      if(closed){respond({focused:false});return;}
+      if(selection&&screen==='pick')document.querySelector('[data-action="pick-'+selection.kind+'"]')?.focus?.();
+      respond({focused:true});
+    },()=>respond({focused:false}));return true;
   }
   if(message?.type!=='locate-workspace')return;
   chrome.windows.getCurrent().then(
@@ -343,7 +357,7 @@ const actions = {
     } catch (e) {
       diagnostics.record('owner-picker',{status:e.name==='AbortError'?'cancelled':'error',kind,errorName:errorName(e),revision:uiRevision});
       if(!closed && screen==='pick' && uiRevision===expected)show('pick',e.name==='AbortError'
-        ? '浏览器取消了选择，尚未建立连接。可重新选择文件或文件夹。' : ioError(e).message);
+        ? '文件选择未完成，尚未建立连接。请重新选择文件或文件夹。' : ioError(e).message);
     } finally {ownerPicking=false;}
   },
   confirm() {
@@ -353,12 +367,18 @@ const actions = {
     const question = draft;
     draft = '';
     if (question.trim()) start(question);
-    else if (!composerKnown) return takeover('未能识别 ' + site + ' 输入框，请在这里填写本地需求。');
+    else if (!composerKnown) {
+      takeover('未能识别 ' + site + ' 输入框，请在这里填写本地需求。');
+      if(!returnAfterGrant)return;
+    }
     else {
       status('connected');
       show('connected');
     }
-    minimize();
+    if(returnAfterGrant) {
+      returnAfterGrant=false;
+      returnToChat().catch(()=>{if(!closed)show(screen,'本地授权已确认，但无法返回原对话。请手动切回原聊天标签页。');});
+    } else minimize();
   },
   chooseAgain,
   cancel:() => finish('cancel'),
@@ -398,6 +418,12 @@ port.onDisconnect.addListener(() => {
     : '与 ' + site + ' 的连接已断开，授权及待审批操作已失效。请回到原页面重新连接。');
   focus();
   if(side)setTimeout(()=>window.close(),500);
+});
+
+addEventListener('pagehide',()=>{
+  if(closed)return;
+  closed=true;invalidate();root=selected=null;
+  postUI({type:'closed'});
 });
 port.onMessage.addListener(msg => {
   switch (msg.type) {

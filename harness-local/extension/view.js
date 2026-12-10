@@ -307,7 +307,7 @@ export function render(state, actions) {
       content.append(heading('访问本地文件', '请选择 AI 在当前对话中可以访问的范围。'),
         pickOptions(actions), privacy(site));
       if(state.selectionStage) {
-        const stages={picker:'正在等待浏览器返回所选文件或目录…',validating:'已选择，正在检查授权范围…',waiting:'正在等待运行页确认选择…'};
+        const stages={picker:'正在等待浏览器返回所选文件或目录…',validating:'已选择，正在检查授权范围…',waiting:'正在等待运行页确认选择…',opening:'正在打开文件授权页…',runner:'请在已打开的授权页选择文件或文件夹。'};
         content.append(el('p',stages[state.selectionStage]||'正在处理目录选择…','subtle'));
       }
       if(state.selectionNotice)content.append(el('p',state.selectionNotice,'message'));
@@ -371,11 +371,16 @@ export function render(state, actions) {
     const info = el('details');
     info.append(el('summary', '兼容性检查'));
     info.append(el('p', '网页状态为建立连接时的快照。空输入框可能只显示语音按钮，新对话首次发送后才会生成会话标识。', 'subtle'));
+    const pickerAvailability=(key,method)=>{
+      if(!state.pickerInOwner)return typeof window[method]==='function'?'可用':'不可用';
+      const available=state.support?.capabilities?.[key];
+      return available===undefined?'待重新连接':available?'可用':'不可用';
+    };
     const checks = [
       ['扩展版本', chrome.runtime.getManifest().version],
       ['浏览器内核', navigator.userAgent.match(/(?:Chrome|Chromium)\/([\d.]+)/)?.[1] || '未识别'],
-      ['文件选择', typeof window.showOpenFilePicker === 'function' ? '可用' : '不可用'],
-      ['目录选择', typeof window.showDirectoryPicker === 'function' ? '可用' : '不可用'],
+      [state.pickerInOwner?'文件选择（授权页）':'文件选择',pickerAvailability('filePickerAvailable','showOpenFilePicker')],
+      [state.pickerInOwner?'目录选择（授权页）':'目录选择',pickerAvailability('directoryPickerAvailable','showDirectoryPicker')],
       ['网页输入框', state.diagnostics?.editor === undefined ? '未取得状态' : state.diagnostics.editor ? '已识别' : '未识别'],
       ['发送按钮', state.diagnostics?.sendButton === undefined ? '未取得状态' : state.diagnostics.sendButton ? '已识别' : '未识别'],
       ['会话标识', state.diagnostics?.session === undefined ? '未取得状态' : state.diagnostics.session ? '已识别' : '未识别']

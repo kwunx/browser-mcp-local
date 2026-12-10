@@ -1,12 +1,11 @@
 import {render} from './view.js';
-import {validateSelection} from './workspace.js';
 import {requestWrite,ioError} from './files.js';
 import {diagnostics} from './diagnostics.js';
 
 const params=new URLSearchParams(location.hash.slice(1));
 const channel=new BroadcastChannel('workspace-ui-'+params.get('key'));
 const viewId=crypto.randomUUID();
-let revision,handle,state,busy=false,serial=0,pendingPick,selectionStage='',selectionNotice='',localMessage='';
+let revision,handle,state,busy=false,serial=0,pendingPick,selectionStage='',selectionNotice='',localMessage='',ownerFocusSerial=0;
 const pendingActions=new Map();
 const errorName=error=>['AbortError','DataCloneError','SecurityError','NotAllowedError','NotFoundError','TypeError'].includes(error?.name)?error.name:'Error';
 const operationId=()=>viewId+':'+(++serial);
@@ -19,7 +18,7 @@ function post(message) {
   }
 }
 function clearPick() {
-  if(pendingPick){clearTimeout(pendingPick.pickerTimer);clearTimeout(pendingPick.ackTimer);}
+  if(pendingPick){clearTimeout(pendingPick.timer);pendingPick.cancel?.();}
   pendingPick=null;busy=false;selectionStage='';selectionNotice='';
 }
 function stopPick(message,status='error') {
@@ -39,55 +38,53 @@ function send(action,value) {
 }
 const actions=Object.fromEntries(['confirm','chooseAgain','cancel','disconnect','reject','showManual','resume','manual','manualOnly','sendResult','returnHarness','back'].map(action=>[action,value=>send(action,value)]));
 actions.pick=async kind=>{
-  if(busy || state?.screen!=='pick')return;
+  if(busy || state?.screen!=='pick' || !['file','directory'].includes(kind))return;
   busy=true;localMessage='';
-  const current={id:operationId(),expected:revision};pendingPick=current;
-  selectionStage='picker';selectionNotice='等待浏览器完成选择。取消后可以重试，也可在运行页授权。';
-  diagnostics.record('panel-picker',{status:'pending',kind,revision});show();
-  current.pickerTimer=setTimeout(()=>{
-    if(pendingPick!==current)return;
-    diagnostics.record('panel-picker',{status:'timeout',kind,revision});
-    selectionNotice='浏览器尚未返回选择结果。可取消选择框后在运行页继续授权。';show();
-  },30000);
+  const current={expected:revision};pendingPick=current;
+  selectionStage='opening';selectionNotice='正在打开当前工作区的授权页…';
+  diagnostics.record('panel-owner-focus',{status:'pending',kind,revision});show();
   try {
-    const method=kind==='directory'?'showDirectoryPicker':'showOpenFilePicker';
-    if(!window.isSecureContext || typeof window[method]!=='function')throw Error('当前侧栏没有提供所需的文件选择能力，请在运行页继续授权。');
-    // Keep the native picker in the direct click handler for user activation.
-    const picked=kind==='directory'?await window.showDirectoryPicker({mode:'read'}):(await window.showOpenFilePicker({multiple:false}))[0];
+    const cancelled=new Promise(resolve=>{current.cancel=()=>resolve({cancelled:true});});
+    const timeout=new Promise(resolve=>{current.timer=setTimeout(()=>resolve({timeout:true}),8000);});
+    const response=chrome.runtime.sendMessage({type:'focus-owner',key:params.get('key'),selection:{kind,revision:current.expected}});
+    const result=await Promise.race([response,timeout,cancelled]);
     if(pendingPick!==current)return;
-    clearTimeout(current.pickerTimer);
-    if(current.expected!==revision || state?.screen!=='pick') {
-      stopPick('界面已变化，本次选择未被接受。请查看当前界面后重新选择。','stale');return;
-    }
-    selectionStage='validating';selectionNotice='正在检查所选访问范围。';show();
-    validateSelection(picked);
-    diagnostics.record('panel-picker',{status:'accepted',kind,revision});
-    selectionStage='waiting';selectionNotice='选择已返回，正在等待运行页接收。';show();
-    current.ackTimer=setTimeout(()=>{
-      if(pendingPick!==current)return;
-      stopPick('运行页尚未确认接收选择。请在运行页检查并继续授权，当前选择不会自动重试。','timeout');
-    },8000);
-    if(!post({type:'picked',handle:picked,revision:current.expected,operationId:current.id})){clearPick();show();}
+    clearPick();
+    if(state?.screen!=='pick')return;
+    diagnostics.record('panel-owner-focus',{status:result?.focused?'accepted':result?.timeout?'timeout':result?.stale?'stale':'error',kind,revision});
+    if(result?.focused) {
+      selectionStage='runner';selectionNotice='已打开授权页。请在该页点击选择按钮，再核对范围并确认；侧栏会同步更新。';
+    } else localMessage=result?.timeout
+      ? '未能确认授权页是否打开。请查看已有的本地工作区运行标签页；当前操作不会自动重试。'
+      : result?.stale?'授权界面已变化，请查看当前范围后重新操作。':'无法找到授权页。请回到聊天页重新连接。';
+    show();
   } catch(e) {
     if(pendingPick!==current)return;
-    diagnostics.record('panel-picker',{status:e.name==='AbortError'?'cancelled':'error',kind,errorName:errorName(e),revision});
-    clearPick();localMessage=e.name==='AbortError'
-      ? '浏览器取消了选择，尚未建立连接。可重试，或在运行页继续授权。' : ioError(e).message;
-    show();
+    diagnostics.record('panel-owner-focus',{status:'error',kind,errorName:errorName(e),revision});
+    clearPick();if(state?.screen==='pick'){localMessage='无法打开授权页。请回到聊天页重新连接。';show();}
   }
 };
 actions.openOwner=async()=>{
   if(pendingPick)stopPick('已停止等待侧栏选择。请在运行页选择并查看范围后确认。','stale');
+  const attempt=++ownerFocusSerial,expectedRevision=revision,expectedScreen=state?.screen;
+  const current=()=>attempt===ownerFocusSerial&&revision===expectedRevision&&state?.screen===expectedScreen;
+  let timer;
   try {
-    const result=await chrome.runtime.sendMessage({type:'focus-owner',key:params.get('key')});
-    diagnostics.record('panel-owner-focus',{status:result?.focused?'accepted':'error',revision});
+    const result=await Promise.race([
+      chrome.runtime.sendMessage({type:'focus-owner',key:params.get('key')}),
+      new Promise(resolve=>{timer=setTimeout(()=>resolve({timeout:true}),8000);})
+    ]);
+    if(!current())return;
+    diagnostics.record('panel-owner-focus',{status:result?.focused?'accepted':result?.timeout?'timeout':'error',revision});
     localMessage=result?.focused
       ? '已打开现有运行页。请在该页选择并确认；本次操作不会自动发送问题。'
-      : '无法找到现有运行页。请回到聊天页重新连接。';
+      :result?.timeout?'未能确认运行页是否打开。请查看已有的本地工作区运行标签页，当前操作不会自动重试。'
+      :'无法找到现有运行页。请回到聊天页重新连接。';
   } catch(e) {
+    if(!current())return;
     diagnostics.record('panel-owner-focus',{status:'error',errorName:errorName(e),revision});
     localMessage='无法打开现有运行页。请回到聊天页重新连接。';
-  }
+  } finally {clearTimeout(timer);}
   show();
 };
 actions.approve=async()=>{
@@ -110,7 +107,7 @@ actions.approve=async()=>{
 };
 function show(){
   if(!state)return;
-  render({...state,message:localMessage||state.message,selectionStage,selectionNotice,
+  render({...state,pickerInOwner:true,message:localMessage||state.message,selectionStage:selectionStage||state.selectionStage,selectionNotice:selectionNotice||state.selectionNotice,
     support:{...state.support,view:diagnostics.snapshot()}},actions);
   const collapse=document.createElement('button');collapse.type='button';collapse.className='collapse-toggle';collapse.dataset.action='collapse';collapse.textContent='收起为悬浮球';
   collapse.addEventListener('click',async()=>{
@@ -128,21 +125,10 @@ channel.onmessage=event=>{
     const changed=revision!==msg.revision;
     const previousScreen=state?.screen;
     if(changed)handle=null;
-    if(pendingPick && (changed || msg.state?.screen!=='pick')) {
-      const accepted=msg.state?.screen==='confirm' && msg.state.selectionOperation===pendingPick.id;
-      diagnostics.record('panel-selection',{status:accepted?'accepted':'stale',revision:msg.revision,expectedRevision:pendingPick.expected});
-      clearPick();
-      localMessage=accepted?'':'界面已变化，本次侧栏选择未被接受。请查看当前范围后重新操作。';
-    }
+    if((pendingPick||selectionStage) && msg.state?.screen!=='pick')clearPick();
     ({state,revision}=msg);
     if(previousScreen!==state.screen && state.screen!=='pick')localMessage='';
     show();
-  }
-  if(msg?.type==='picked-result' && msg.operationId===pendingPick?.id) {
-    diagnostics.record('panel-receipt',{status:msg.status,revision:msg.revision,expectedRevision:pendingPick.expected});
-    if(msg.status==='accepted') {
-      selectionNotice='运行页已接收选择，正在同步确认界面。';show();post({type:'hello'});
-    } else {stopPick(msg.message||'运行页未接受本次选择。请在运行页查看并重试。',msg.status==='stale'?'stale':'error');post({type:'hello'});}
   }
   if(msg?.type==='action-result' && pendingActions.has(msg.operationId)) {
     const pending=pendingActions.get(msg.operationId);clearTimeout(pending.timer);pendingActions.delete(msg.operationId);
