@@ -253,11 +253,27 @@
     return () => listeners.abort();
   }
 
+  function isInlineURLIcon(node, input) {
+    if (!['chatgpt.com', 'chat.openai.com'].includes(location.hostname) ||
+        !input.matches('.ProseMirror,[data-composer-markdown]') || node.localName !== 'span' ||
+        node.hasAttribute('data-lexical-decorator')) return false;
+    // Observed ChatGPT autolinks add two nested contenteditable=false spans
+    // around an empty globe SVG. They are presentation, not file attachments.
+    // Limit this exception to that marked icon; never exempt the whole link.
+    const icon = node.closest('span[data-inline-url-icon].ProseMirror-widget[aria-hidden="true"][contenteditable="false"]');
+    const link = icon?.closest('span[data-rich-text-generated-autolink][text-link-href]');
+    return !!link && input.contains(link) && /^https?:\/\//i.test(link.getAttribute('text-link-href')) &&
+      icon.textContent === '' && [icon, ...icon.querySelectorAll('*')].every(child =>
+        ['span', 'svg', 'path'].includes(child.localName) && !child.hasAttribute('data-lexical-decorator') &&
+        !child.matches('[role],[tabindex],[contenteditable="true"],[contenteditable="plaintext-only"]'));
+  }
+
   function inputGuards(input) {
     const pastedText = input.closest('form')?.querySelectorAll(
       'button[aria-label="移除粘贴的文本附件"],button[aria-label="Remove pasted text attachment"]');
     return {composing, readonly: input.matches(':disabled,[readonly]'),
-      attachments: input.querySelectorAll('img,[contenteditable="false"],[data-lexical-decorator]').length + (pastedText?.length || 0)};
+      attachments: [...input.querySelectorAll('img,[contenteditable="false"],[data-lexical-decorator]')]
+        .filter(node => !isInlineURLIcon(node, input)).length + (pastedText?.length || 0)};
   }
 
   async function fill(input, text, check = () => {}, inserted = () => {}) {
@@ -407,7 +423,9 @@
       const guards = inputGuards(input);
       if (guards.composing || guards.readonly || guards.attachments) {
         traceSend(stage, 'failed', guards.composing ? 'composing' : guards.readonly ? 'readonly' : 'attachment', input, expected);
-        throw Error('输入框正在编辑或包含附件，请手动接管。');
+        throw Error(guards.composing ? '输入法尚未完成编辑，请完成输入后继续。' : guards.readonly
+          ? '输入框当前只读，已暂停自动发送。'
+          : '输入框包含附件或无法识别的嵌入内容，已保留草稿，请手动接管。');
       }
       const actual = read(input);
       if (actual !== expected) {

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {setupDrawer,requests,until} = require('./drawer-helpers.cjs');
+const {decorateInlineURL} = require('./chatgpt-autolink.cjs');
 
 async function assertOrdinaryOwner(h) {
   const owner = h.owners()[0];
@@ -170,12 +171,13 @@ test('网页抽屉 · 长文件结果回传到 ChatGPT 正文，继续下一次�
   const owner = await h.open();
   await h.grant(owner, 'file');
   const req = requests(await h.page.evaluate(() => sent[0]));
-  const text = 'sample project 😀\n'.repeat(650);
+  const text = 'sample project 😀\n'.repeat(300)+'https://example.invalid/docs\n'+'sample project 😀\n'.repeat(350);
   assert.ok(Buffer.byteLength(text)<16*1024, 'fixture fits the existing per-read limit');
   await owner.evaluate(async text => {
     const writer = await __qaFile.createWritable();
     await writer.write(text);await writer.close();
   }, text);
+  await h.page.addScriptTag({content:'window.decorateInlineURL = '+decorateInlineURL.toString()});
   await h.page.evaluate(() => {
     const old = document.querySelector('textarea');
     const input = document.createElement('div');
@@ -191,6 +193,7 @@ test('网页抽屉 · 长文件结果回传到 ChatGPT 正文，继续下一次�
         input.before(attachment);
         input.textContent = '';
       }
+      decorateInlineURL(input);
     });
     document.querySelector('form').onsubmit = event => {
       event.preventDefault();

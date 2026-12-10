@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {test} = require('node:test');
 const {launch} = require('./launch.cjs');
+const {decorateInlineURL} = require('./chatgpt-autolink.cjs');
 
 const sample = JSON.stringify({version:1,result:{text:('示例内容 😀  a\n').repeat(1700)}});
 
@@ -11,6 +12,7 @@ const sample = JSON.stringify({version:1,result:{text:('示例内容 😀  a\n')
 async function fixture(page) {
   await page.goto('https://chatgpt.com/c/long-input-test');
   await page.addScriptTag({path:path.resolve(__dirname, '../harness-local/extension/adapter.js')});
+  await page.addScriptTag({content:'window.decorateInlineURL = ' + decorateInlineURL.toString()});
   await page.evaluate(() => {
     window.sent = [];
     window.promotions = 0;
@@ -69,6 +71,60 @@ test('ChatGPT 长结果保持普通正文，附件与中途改稿继续拦截', 
     assert.equal(await page.evaluate(() => promotions), 0);
     assert.equal(await page.getByRole('button', {name:'移除粘贴的文本附件'}).count(), 0);
     assert.equal(await page.evaluate(() => HarnessAdapter.diagnosticTrace().at(-1).category), 'ack-confirmed');
+  });
+
+  await t.test('短 JSON 中的网址图标有两层不可编辑元素，仍按原文发送一次', async () => {
+    await fixture(page);
+    const text=JSON.stringify({version:1,result:{text:'参见 [说明](https://example.invalid/docs)。'}});
+    await page.evaluate(() => { onTestInput = () => decorateInlineURL(HarnessAdapter.composer()); });
+    await page.evaluate(text => HarnessAdapter.send(text, '', () => true), text);
+    assert.equal(await page.locator('[contenteditable="false"]').count(), 2, 'fixture reproduces both noneditable globe spans');
+    assert.deepEqual(await page.evaluate(() => sent), [text]);
+    assert.deepEqual(await page.evaluate(() => HarnessAdapter.diagnosticTrace().at(-1).guards),
+      {composing:false,readonly:false,attachments:0});
+  });
+
+  await t.test('分段填入的长结果在中途出现网址图标后仍完整回传', async () => {
+    await fixture(page);
+    const text=JSON.stringify({version:1,result:{text:'示例 '.repeat(1300)+'https://example.invalid/docs '+'后续内容 '.repeat(1600)}});
+    await page.evaluate(() => { onTestInput = () => decorateInlineURL(HarnessAdapter.composer()); });
+    await page.evaluate(text => HarnessAdapter.send(text, '', () => true), text);
+    assert.deepEqual(await page.evaluate(() => sent), [text]);
+    assert.equal(await page.evaluate(() => promotions), 0);
+    assert.equal(await page.locator('[data-inline-url-icon]').count(), 1);
+  });
+
+  for (const kind of ['image-in-link','image-in-icon','unknown-widget','icon-with-text','lexical-widget','interactive-icon']) {
+    await t.test('保留真实附件及其他嵌入内容的拦截 · '+kind, async () => {
+      await fixture(page);
+      const text='https://example.invalid/docs';
+      await page.locator('[contenteditable=true]').fill(text);
+      await page.evaluate(kind => {
+        const input=HarnessAdapter.composer();
+        const link=decorateInlineURL(input), icon=link.querySelector('[data-inline-url-icon]');
+        if(kind==='image-in-link'||kind==='image-in-icon') {
+          const image=document.createElement('img');
+          (kind==='image-in-link'?link:icon).append(image);
+        } else if(kind==='unknown-widget') {
+          const widget=document.createElement('span');widget.contentEditable='false';link.append(widget);
+        } else if(kind==='icon-with-text') icon.append(document.createTextNode('unrecognized content'));
+        else if(kind==='lexical-widget') icon.querySelector('span').setAttribute('data-lexical-decorator','true');
+        else icon.setAttribute('role','button');
+      },kind);
+      await assert.rejects(page.evaluate(() => HarnessAdapter.send(HarnessAdapter.read(), HarnessAdapter.read(), () => true)), /附件或无法识别的嵌入内容/);
+      assert.deepEqual(await page.evaluate(() => sent), []);
+      assert.ok(await page.locator('[contenteditable="false"]').count()>=2, 'blocked content is preserved');
+    });
+  }
+
+  await t.test('同名图标在非 ChatGPT 页面不获得例外', async () => {
+    await fixture(page);
+    await page.route('https://fixture.invalid/**',route=>route.fulfill({contentType:'text/html',body:
+      '<main></main><form><div data-composer-input class="ProseMirror" contenteditable="true">https://example.invalid/docs</div><button data-send type="button">发送</button></form>'}));
+    await page.goto('https://fixture.invalid/');
+    await page.addScriptTag({path:path.resolve(__dirname, '../harness-local/extension/adapter.js')});
+    await page.addScriptTag({content:'('+decorateInlineURL.toString()+')(document.querySelector("[contenteditable]"))'});
+    await assert.rejects(page.evaluate(() => HarnessAdapter.send(HarnessAdapter.read(), HarnessAdapter.read(), () => true)), /附件或无法识别/);
   });
 
   await t.test('预先存在的正文外附件不被发送或移除，诊断区分附件原因', async () => {
