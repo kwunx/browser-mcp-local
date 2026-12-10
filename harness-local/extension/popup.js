@@ -53,8 +53,8 @@ function sameApproval(item,revision) {
 async function preparePicker(kind,revision) {
   if(closed||screen!=='pick'||ownerPicking||revision!==uiRevision||!['file','directory'].includes(kind))return false;
   returnAfterGrant=true;
-  show('pick','请在此页点击“'+(kind==='directory'?'选择文件夹':'选择文件')+'”，选择后核对访问范围并确认。',
-    {selectionKind:kind,selectionNotice:'在此授权页完成选择；确认后将返回原对话。'});
+  show('pick','请在此页点击“'+(kind==='directory'?'选择文件夹':'选择文件')+'”。选好后将自动回到原对话，在右侧确认访问范围。',
+    {selectionKind:kind,selectionNotice:'此页只用于浏览器文件授权；后续操作继续在原对话右侧完成。'});
   const prepared=uiRevision;
   await focusOwner();
   if(closed)return false;
@@ -413,10 +413,16 @@ const actions = {
       selected = picked;
       diagnostics.record('owner-picker',{status:'accepted',kind,revision:uiRevision});
       show('confirm');
+      if(returnAfterGrant) await returnToChat().catch(()=>{
+        if(!closed&&screen==='confirm')show('confirm','文件已选好，但无法自动返回原对话。请手动切回原聊天标签页，在右侧确认访问范围。');
+      });
     } catch (e) {
       diagnostics.record('owner-picker',{status:e.name==='AbortError'?'cancelled':'error',kind,errorName:errorName(e),revision:uiRevision});
-      if(!closed && screen==='pick' && uiRevision===expected)show('pick',e.name==='AbortError'
-        ? '文件选择未完成，尚未建立连接。请重新选择文件或文件夹。' : ioError(e).message);
+      if(!closed && screen==='pick' && uiRevision===expected) {
+        show('pick',e.name==='AbortError'
+          ? '文件选择未完成，尚未建立连接。请重新选择文件或文件夹。' : ioError(e).message);
+        if(returnAfterGrant)await returnToChat().catch(()=>{});
+      }
     } finally {ownerPicking=false;}
   },
   confirm() {

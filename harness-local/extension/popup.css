@@ -22,6 +22,16 @@ button:disabled { opacity: .6; cursor: default; }
   padding: 22px 24px 16px;
   gap: 16px;
 }
+.owner-page { min-height: 100vh; background: var(--soft); padding: 24px; }
+.owner-page #workspace {
+  width: 100%;
+  max-width: 680px;
+  min-height: 0;
+  margin: 16px auto;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #fff;
+}
 header, footer, .row, .path, .note, .options, .facts li {
   display: flex;
   align-items: center;
@@ -137,6 +147,8 @@ pre, .code { white-space: pre-wrap; overflow-wrap: anywhere; }
 .remove, .remove .sign { color: #a32b31; }
 .end-mark { color: #654b1d; background: #fff1ce; font: 12px/1.5 system-ui, sans-serif; margin-left: 6px; }
 @media (max-width: 400px), (max-height: 420px) {
+  .owner-page { padding: 10px; }
+  .owner-page #workspace { margin-block: 0; }
   #workspace { padding: 14px; gap: 12px; }
   .option { padding: 12px; }
   button { padding-inline: 10px; }

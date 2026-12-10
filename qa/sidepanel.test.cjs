@@ -34,19 +34,26 @@ for (const kind of ['file','directory']) {
     await h.installOPFS(owner, kind, {cancelFirst:true});
     await h.controls.click('pick-' + kind);
     await owner.waitForFunction(async () => (await chrome.tabs.getCurrent()).active);
+    const card=await owner.locator('#workspace').boundingBox();
+    assert.ok(card.width<=680, 'authorization uses a compact card instead of a full-width workspace');
     assert.equal(await owner.evaluate(() => __pickerCalls), 0, 'drawer focuses existing owner without automatically opening a chooser');
     assert.equal(await owner.evaluate(() => document.activeElement?.dataset.action), 'pick-' + kind);
     assert.equal(await h.page.evaluate(() => sent.length), 0, 'selection intent does not send the pending question');
     await owner.locator('[data-action=pick-' + kind + ']').click();
     await owner.waitForFunction(() => !document.querySelector('[data-action=confirm]'));
+    await h.page.waitForFunction(() => document.visibilityState === 'visible');
     assert.equal(await h.page.evaluate(() => sent.length), 0, 'cancelled picker does not grant or send');
+    await h.controls.click('pick-' + kind);
+    await owner.waitForFunction(async () => (await chrome.tabs.getCurrent()).active);
     await owner.locator('[data-action=pick-' + kind + ']').click();
     await owner.locator('[data-action=confirm]').waitFor();
+    await h.page.waitForFunction(() => document.visibilityState === 'visible');
+    assert.equal(await owner.evaluate(async () => (await chrome.tabs.getCurrent()).active), false, 'picker returns to chat before granting access');
     await h.controls.wait('confirm');
     assert.match((await h.controls.snapshot()).text, /确认本地访问/);
     assert.equal(await h.page.evaluate(() => sent.length), 0, 'successful selection still awaits confirmation');
     assert.deepEqual(await owner.evaluate(() => __pickerGestures), [true,true], 'native pickers retain a fresh trusted owner gesture');
-    if (kind === 'file') await owner.locator('[data-action=confirm]').click();
+    if (kind === 'file') { await owner.bringToFront(); await owner.locator('[data-action=confirm]').click(); }
     else await h.controls.click('confirm');
     assert.match(await h.waitSent(1), /读取本地文件$/);
     await h.page.waitForFunction(() => document.visibilityState === 'visible');
@@ -156,4 +163,45 @@ test('网页抽屉 · 首写权限由授权页真实点击请求后写入并返�
   assert.equal(await h.disk(owner), 'permission-approved drawer file');
   await h.page.waitForFunction(() => document.visibilityState === 'visible');
   assert.equal(await owner.evaluate(async () => (await chrome.tabs.getCurrent()).active), false, 'owner approval returns to the original chat');
+});
+
+test('网页抽屉 · 长文件结果回传到 ChatGPT 正文，继续下一次工具读取', {timeout:45000}, async t => {
+  const h = await setupDrawer(t);
+  const owner = await h.open();
+  await h.grant(owner, 'file');
+  const req = requests(await h.page.evaluate(() => sent[0]));
+  const text = 'sample project 😀\n'.repeat(650);
+  assert.ok(Buffer.byteLength(text)<16*1024, 'fixture fits the existing per-read limit');
+  await owner.evaluate(async text => {
+    const writer = await __qaFile.createWritable();
+    await writer.write(text);await writer.close();
+  }, text);
+  await h.page.evaluate(() => {
+    const old = document.querySelector('textarea');
+    const input = document.createElement('div');
+    input.contentEditable = 'true';input.dataset.composerInput = '';input.className = 'ProseMirror';
+    input.textContent = old.value;
+    old.replaceWith(input);
+    window.promotions = 0;
+    input.addEventListener('input', event => {
+      if (event.data?.length > 5000) {
+        promotions++;
+        const attachment = document.createElement('button');
+        attachment.type = 'button';attachment.setAttribute('aria-label','移除粘贴的文本附件');
+        input.before(attachment);
+        input.textContent = '';
+      }
+    });
+    document.querySelector('form').onsubmit = event => {
+      event.preventDefault();
+      sent.push(input.textContent);add('user',input.textContent);input.textContent = '';
+    };
+  });
+  await h.reply(req('local_read', {path:'drawer.txt'}));
+  assert.ok(JSON.parse(await h.waitSent(2)).result.text === text, 'entire long result arrives unchanged');
+  assert.equal(await h.page.evaluate(() => promotions), 0, 'long local result never becomes a pasted attachment');
+  await h.controls.wait('disconnect');
+  await h.reply(req('local_search', {path:'drawer.txt',query:'sample project'}));
+  assert.equal(JSON.parse(await h.waitSent(3)).ok, true, 'automatic tool loop continues after the long result');
+  await h.controls.wait('disconnect');
 });

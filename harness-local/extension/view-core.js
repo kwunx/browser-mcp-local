@@ -319,6 +319,7 @@ function draw(state, actions) {
     case 'pick':
       content.append(heading('访问本地文件', '请选择 AI 在当前对话中可以访问的范围。'),
         pickOptions(actions), privacy(site));
+      if(state.pickerInOwner)content.append(el('p','浏览器会临时切到文件授权页。选好后自动回到这里，再确认访问范围。','subtle'));
       if(state.selectionStage) {
         const stages={picker:'正在等待浏览器返回所选文件或目录…',validating:'已选择，正在检查授权范围…',waiting:'正在等待运行页确认选择…',opening:'正在打开文件授权页…',runner:'请在已打开的授权页选择文件或文件夹。'};
         content.append(el('p',stages[state.selectionStage]||'正在处理目录选择…','subtle'));
