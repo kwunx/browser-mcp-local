@@ -1,3 +1,5 @@
+import {diagnostics,formatReport,copyReport} from './diagnostics.js';
+
 const icons = {
   directory: 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z M3 10h18',
   file: 'M6 3h8l5 5v13H5V3Z M14 3v6h5 M9 13h6 M9 17h4',
@@ -294,6 +296,11 @@ export function render(state, actions) {
     case 'pick':
       content.append(heading('访问本地文件', '请选择 AI 在当前对话中可以访问的范围。'),
         pickOptions(actions), privacy(site));
+      if(state.selectionStage) {
+        const stages={picker:'正在等待浏览器返回所选文件或目录…',validating:'已选择，正在检查授权范围…',waiting:'正在等待运行页确认选择…'};
+        content.append(el('p',stages[state.selectionStage]||'正在处理目录选择…','subtle'));
+      }
+      if(state.selectionNotice)content.append(el('p',state.selectionNotice,'message'));
       footer.append(cancel);
       break;
     case 'confirm':
@@ -347,6 +354,9 @@ export function render(state, actions) {
     notice.setAttribute('role', 'alert');
     content.insertBefore(notice, content.firstChild.nextSibling);
   }
+  if(actions.openOwner && ['pick','confirm','approval','manual','error'].includes(screen)) {
+    footer.prepend(button('open-owner',screen==='approval'?'在运行页审批':'在运行页继续操作',actions.openOwner,'link first'));
+  }
   if (screen === 'pick' || screen === 'disconnected') {
     const info = el('details');
     info.append(el('summary', '兼容性检查'));
@@ -363,9 +373,18 @@ export function render(state, actions) {
     for (const [name, result] of checks) info.append(el('p', name + '　' + result));
     content.append(info);
   }
-  content.append(footer);
+  const support=el('details',undefined,'support');
+  support.append(el('summary','故障诊断（无需控制台）'),el('p','仅记录版本、处理阶段和字符统计，不含文件正文、目录路径或对话内容，也不会自动发送。','subtle'));
+  const report=state.support||diagnostics.snapshot();
+  const reportText=el('textarea');reportText.id='diagnostic-report';reportText.readOnly=true;
+  reportText.setAttribute('aria-label','诊断信息');reportText.value=formatReport(report);
+  const copy=button('copy-diagnostics','复制诊断信息',async()=>{
+    try{await copyReport(report);copy.textContent='诊断信息已复制';}
+    catch{reportText.focus();reportText.select();copy.textContent='请按 Ctrl+C 复制已选内容';}
+  });
+  support.append(reportText,copy);content.append(support,footer);
   if (busy) {
-    for (const control of content.querySelectorAll('button, textarea')) control.disabled = true;
+    for (const control of content.querySelectorAll('button, textarea'))if(!control.closest('.support'))control.disabled = true;
     footer.prepend(el('span', '正在处理…', 'subtle first'));
   }
   main.setAttribute('aria-busy', String(Boolean(busy)));

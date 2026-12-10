@@ -198,6 +198,7 @@
     state = 'manual';
     link.step='需要处理异常，请展开工作区';
     notice = reason;
+    post({type:'diagnostic',trace:adapter.diagnosticTrace?.()});
     post({type:'manual', reason});
     paint();
   }

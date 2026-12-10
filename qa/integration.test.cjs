@@ -310,6 +310,16 @@ test('预连接目录后自动发送失败，手动发送协议仍可粘贴 JSON
   assert.ok(prompt.includes('禁止调用云端文件'));
   assert.equal(await input.inputValue(), prompt);
   assert.equal((await sent()).length, 0);
+  // Support can diagnose the failed acknowledgment without exporting chat or file data.
+  const report=await popup.locator('#diagnostic-report').inputValue();
+  const support=JSON.parse(report);
+  const trace=support.events.find(event=>event.stage==='adapter')?.details;
+  assert.ok(trace?.some(event=>event.stage==='ack'&&event.category==='ack-unconfirmed'),report);
+  for(const privateValue of [question,'welcome.js','禁止调用云端文件',requests(prompt)('local_list',{}).taskId])assert.ok(!report.includes(privateValue));
+  await popup.locator('.support summary').click();
+  await popup.evaluate(()=>{navigator.clipboard.writeText=async value=>{window.copiedSupport=value;};});
+  await button(popup,'copy-diagnostics').click();
+  assert.equal(await popup.evaluate(()=>copiedSupport),report);
   // A real click sends the already-filled draft after automatic delivery failed.
   await page.locator('[data-send]').click();
   assert.equal(await waitSent(1), prompt);

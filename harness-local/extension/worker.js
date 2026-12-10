@@ -2,6 +2,14 @@ importScripts('sites.js');
 const entry = 'index.html';
 let opening = false, panelRequest = null;
 chrome.runtime.onMessage.addListener((msg,sender,respond)=>{
+  if(msg?.type==='focus-owner' && sender.id===chrome.runtime.id && !sender.tab &&
+    sender.url?.split('#')[0]===chrome.runtime.getURL('panel-view.html') && /^[a-f0-9]{32}$/.test(msg.key)) {
+    // This path only focuses the existing owner. It never creates a workspace,
+    // opens a picker, confirms a grant, or resends a conversation message.
+    chrome.runtime.sendMessage({type:'focus-workspace',key:msg.key}).then(
+      result=>respond({focused:result?.focused===true}),()=>respond({focused:false})
+    );return true;
+  }
   if(msg?.type==='collapse-panel' && sender.id===chrome.runtime.id && !sender.tab && sender.url?.split('#')[0]===chrome.runtime.getURL('panel-view.html')) {
     // Older native panels lack close(). Disable then re-enable the global
     // panel in the worker, which survives destruction of the presentation.

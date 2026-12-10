@@ -34,6 +34,21 @@ test('原生侧栏与悬浮球：拖动、后台执行与审批恢复 · '+kind,
   const evaluate=async expression=>{const result=await command('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true,userGesture:true});if(result.exceptionDetails)throw Error(JSON.stringify(result.exceptionDetails));return result.result.value;};
   for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('[data-action=pick-file]')"))break;await page.waitForTimeout(100);}
   assert.equal(context.pages().length,before+1,'one inactive extension owner tab, no popup');
+  if(kind==='directory') {
+    await evaluate("window.showDirectoryPicker=async()=>{throw new DOMException('cancelled','AbortError')};document.querySelector('[data-action=pick-directory]').click()");
+    for(let i=0;i<30;i++){if(await evaluate("document.body.innerText.includes('浏览器取消了选择')"))break;await page.waitForTimeout(50);}
+    assert.equal(await evaluate("document.body.innerText.includes('浏览器取消了选择')"),true,'native panel renders a cancelled picker notice');
+    await evaluate("window.showDirectoryPicker=()=>new Promise(()=>{});document.querySelector('[data-action=pick-directory]').click()");
+    assert.equal(await evaluate("document.body.innerText.includes('等待浏览器')"),true,'native panel renders an outstanding picker stage');
+    assert.equal(await evaluate("document.querySelector('[data-action=open-owner]').disabled"),false,'fallback remains clickable while picker is pending');
+    await evaluate("document.querySelector('[data-action=open-owner]').click()");
+    const runningOwner=context.pages().find(p=>p.url().includes('/index.html#'));
+    await runningOwner.waitForFunction(async()=> (await chrome.tabs.getCurrent()).active);
+    assert.equal(context.pages().length,before+1,'fallback only focuses the existing owner');
+    assert.equal(await page.evaluate(()=>sent.length),0,'fallback never confirms access or sends the pending question');
+    assert.ok(await runningOwner.locator('[data-action=pick-directory]').count(),'owner awaits a separate user selection');
+    await page.bringToFront();
+  }
   await evaluate(`(async()=>{let root=await navigator.storage.getDirectory();if('${kind}'==='directory')root=await root.getDirectoryHandle('companion-demo',{create:true});const file=await root.getFileHandle('panel.txt',{create:true});const stream=await file.createWritable();await stream.write('native sidebar file');await stream.close();window.showOpenFilePicker=async()=>[file];window.showDirectoryPicker=async()=>root;document.querySelector('[data-action=pick-${kind}]').click()})()`);
   for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('[data-action=confirm]')"))break;await page.waitForTimeout(100);}
   await evaluate("document.querySelector('[data-action=confirm]').click()");

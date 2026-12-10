@@ -2,6 +2,7 @@ import {render} from './view.js';
 import {Workspace, validateSelection} from './workspace.js';
 import {requestWrite, fatal, ioError} from './files.js';
 import {Task} from './protocol.js';
+import {diagnostics} from './diagnostics.js';
 
 const params = new URLSearchParams(location.hash.slice(1));
 const port = chrome.tabs.connect(Number(params.get('tab')), {
@@ -14,21 +15,72 @@ const labels = {
 };
 let selected, root, task, pending, draft = '', screen, transfer = '', manual = false;
 let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
-let diagnostics = {}, site = 'AI 网页', manualReason = '';
+let pageDiagnostics = {}, site = 'AI 网页', manualReason = '', ownerPicking = false;
 const checks = new Map();
 const side = params.get('surface') === 'owner';
 const ui = new BroadcastChannel('workspace-ui-'+params.get('key'));
 let latestUI, uiRevision=0, ownerCollapsed=false;
-function publish() { if(latestUI)ui.postMessage({type:'state',state:latestUI,handle:selected||root,revision:uiRevision}); }
+const errorName = error => ['AbortError','DataCloneError','SecurityError','NotAllowedError','NotFoundError','TypeError'].includes(error?.name) ? error.name : 'Error';
+function postUI(message) {
+  try { ui.postMessage(message); return true; }
+  catch(e) { diagnostics.record('owner-broadcast',{status:'error',errorName:errorName(e),revision:uiRevision}); return false; }
+}
+function publish() {
+  if(!latestUI)return;
+  // Ordinary UI state must not depend on cloning a native filesystem handle.
+  latestUI.support=diagnostics.snapshot();
+  postUI({type:'state',state:latestUI,revision:uiRevision});
+  if(screen==='approval' && root && !postUI({type:'approval-handle',handle:root,revision:uiRevision})) {
+    postUI({type:'handle-unavailable',revision:uiRevision});
+  }
+}
+function receipt(msg,status,message='') {
+  postUI({type:msg.type==='picked'?'picked-result':'action-result',operationId:msg.operationId,action:msg.action,status,message,revision:uiRevision});
+}
 ui.onmessage=event=>{
   const msg=event.data;
   if(msg?.type==='hello') { ownerCollapsed=false;publish(); send({type:'visibility',collapsed:false}); return; }
   if(msg?.type==='bye') { ownerCollapsed=true;send({type:'visibility',collapsed:true}); return; }
-  if(closed || msg?.revision!==uiRevision)return;
+  if(!msg || !['picked','action','draft'].includes(msg.type))return;
+  if(closed || msg.revision!==uiRevision) {
+    diagnostics.record('owner-receive',{status:'stale',revision:uiRevision,expectedRevision:msg.revision});
+    if(msg.type!=='draft')receipt(msg,'stale','界面已变化，本次操作未执行。请查看当前界面后重新操作。');
+    return;
+  }
   if(msg.type==='draft' && screen==='manual' && typeof msg.value==='string' && msg.value.length<=3*1024*1024) {latestUI.requestDraft=msg.value;return;}
-  if(msg.type==='picked' && screen==='pick') {
-    try {validateSelection(msg.handle);selected=msg.handle;show('confirm');} catch(e){show('pick',e.message);}
-  } else if(msg.type==='action' && Object.hasOwn(actions,msg.action)) actions[msg.action](msg.value);
+  if(msg.type==='picked') {
+    if(screen!=='pick' || typeof msg.operationId!=='string' || !/^[a-zA-Z0-9:-]{1,90}$/.test(msg.operationId)) {
+      receipt(msg,'stale','选择界面已变化，本次选择未被接受。请重新选择。');return;
+    }
+    try {
+      validateSelection(msg.handle);selected=msg.handle;
+      diagnostics.record('owner-selection',{status:'accepted',revision:uiRevision,kind:selected.kind});
+      show('confirm','',{selectionOperation:msg.operationId});receipt(msg,'accepted');
+    } catch(e) {
+      diagnostics.record('owner-selection',{status:'error',errorName:errorName(e),revision:uiRevision});
+      receipt(msg,'error',ioError(e).message);show('pick',ioError(e).message);
+    }
+  } else if(msg.type==='action' && Object.hasOwn(actions,msg.action)) {
+    try {
+      Promise.resolve(actions[msg.action](msg.value)).catch(e=>{
+        diagnostics.record('owner-action',{status:'error',errorName:errorName(e),revision:uiRevision});
+        const message='运行页未能完成操作，请在运行页查看并重试。';
+        // An initial receipt acknowledges delivery, not asynchronous completion.
+        // Publish failures as canonical state even after that receipt was read.
+        if(!closed)show(screen||'pick',message,{
+          proposal:latestUI?.proposal,busy:latestUI?.busy,requestDraft:latestUI?.requestDraft
+        });
+        receipt(msg,'error',message);
+      });
+      receipt(msg,'accepted');
+    } catch(e) {receipt(msg,'error',ioError(e).message);}
+  }
+};
+ui.onmessageerror=()=>{
+  diagnostics.record('owner-receive',{status:'error',errorName:'DataCloneError',revision:uiRevision});
+  if(!closed)show(screen||'pick','侧栏选择未能传到运行页。请在运行页继续选择并确认。',{
+    proposal:latestUI?.proposal,busy:latestUI?.busy,requestDraft:latestUI?.requestDraft
+  });
 };
 chrome.tabs.getCurrent().then(tab=>tab&&chrome.tabs.update(tab.id,{autoDiscardable:false})).catch(()=>{});
 async function returnToChat() {
@@ -36,19 +88,30 @@ async function returnToChat() {
   await chrome.windows.update(tab.windowId, {focused:true});
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (closed || message?.type !== 'locate-workspace' || sender.id !== chrome.runtime.id || sender.tab) return;
+  if(closed || sender.id!==chrome.runtime.id || sender.tab)return;
+  if(message?.type==='focus-workspace' && message.key===params.get('key')) {
+    focusOwner().then(()=>respond({focused:true}),()=>respond({focused:false}));return true;
+  }
+  if(message?.type!=='locate-workspace')return;
   chrome.windows.getCurrent().then(
     window => respond({type:'workspace', windowId:window.id,viewURL:chrome.runtime.getURL('panel-view.html')+location.hash}),
     () => respond({type:'unavailable'})
   );
   return true;
 });
+async function focusOwner() {
+  const tab=await chrome.tabs.getCurrent();
+  if(!tab)throw Error('运行页已关闭，请回到聊天页重新连接。');
+  await chrome.tabs.update(tab.id,{active:true});
+  await chrome.windows.update(tab.windowId,{focused:true});
+  diagnostics.record('owner-focus',{status:'accepted',revision:uiRevision});
+}
 
 function show(next, message = '', extra = {}) {
   screen = next;
   const handle = selected || root;
   latestUI={screen, message, logs, draft, name:handle?.name, kind:handle?.kind, transfer,
-    needsQuestion:!task, diagnostics, paused, site, ...extra};
+    needsQuestion:!task, diagnostics:pageDiagnostics, paused, site, support:diagnostics.snapshot(), ...extra};
   uiRevision++;
   render(latestUI, actions); publish();
   if(side){
@@ -91,7 +154,7 @@ function finish(type) {
   send({type});
   invalidate();
   closed = true;
-  ui.postMessage({type:'closed'});
+  postUI({type:'closed'});
   ui.close(); window.close();
 }
 
@@ -230,18 +293,29 @@ function chooseAgain() {
 }
 const actions = {
   async pick(kind) {
+    if(ownerPicking || closed || screen!=='pick')return;
+    ownerPicking=true;
+    show('pick','',{selectionStage:'picker',selectionNotice:'等待浏览器完成选择。取消后可以重试。'});
+    const expected=uiRevision;
+    diagnostics.record('owner-picker',{status:'pending',kind,revision:expected});
     try {
       if (!window.isSecureContext || typeof window[kind === 'directory' ? 'showDirectoryPicker' : 'showOpenFilePicker'] !== 'function') {
         throw Error('当前浏览器没有提供所需的本地文件选择能力。');
       }
       const picked = kind === 'directory' ? await window.showDirectoryPicker({mode:'read'}) :
         (await window.showOpenFilePicker({multiple:false}))[0];
+      if(closed || screen!=='pick' || uiRevision!==expected) {
+        diagnostics.record('owner-picker',{status:'stale',kind,revision:uiRevision,expectedRevision:expected});return;
+      }
       validateSelection(picked);
       selected = picked;
+      diagnostics.record('owner-picker',{status:'accepted',kind,revision:uiRevision});
       show('confirm');
     } catch (e) {
-      if (e.name !== 'AbortError') show('pick', ioError(e).message);
-    }
+      diagnostics.record('owner-picker',{status:e.name==='AbortError'?'cancelled':'error',kind,errorName:errorName(e),revision:uiRevision});
+      if(!closed && screen==='pick' && uiRevision===expected)show('pick',e.name==='AbortError'
+        ? '浏览器取消了选择，尚未建立连接。可重新选择文件或文件夹。' : ioError(e).message);
+    } finally {ownerPicking=false;}
   },
   confirm() {
     if (!selected) return;
@@ -300,8 +374,12 @@ port.onMessage.addListener(msg => {
       site = msg.site || 'AI 网页';
       draft = msg.draft;
       composerKnown = msg.composerKnown;
-      diagnostics = msg.diagnostics || {};
+      pageDiagnostics = msg.diagnostics || {};
       show('pick', !composerKnown ? '未识别到输入框，连接后可手动复制问题和结果。' : !side ? '当前浏览器未能启用原生侧栏，使用普通扩展标签页。选择后会返回聊天，审批时切回本页。' : '');
+      break;
+    case 'diagnostic':
+      diagnostics.record('adapter',msg.trace);
+      if(latestUI){latestUI.support=diagnostics.snapshot();publish();}
       break;
     case 'reveal': ownerCollapsed=false;send({type:'visibility',collapsed:false});chrome.tabs.getCurrent().then(tab=>tab&&chrome.tabs.update(tab.id,{active:true})); break;
     case 'focus': focus(['approval','manual'].includes(screen)); break;

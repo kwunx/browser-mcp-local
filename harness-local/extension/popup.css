@@ -147,3 +147,5 @@ pre, .code { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 
 .collapse-toggle { align-self: flex-end; flex: none; font-size: 12px; padding: 5px 10px; color: var(--muted); border-color: var(--line); }
+.support { border-top:1px solid var(--line); padding-top:10px; }
+.support textarea { max-height:220px; margin:8px 0; }
