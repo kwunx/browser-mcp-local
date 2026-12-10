@@ -6,6 +6,7 @@ for(const stage of 'owner-broadcast owner-receive owner-selection owner-action o
 for(const tag of ['I','U','S','BLOCKQUOTE'])enums.add(tag);
 for(const value of ['delivery','submitted','blocked'])enums.add(value);
 const errors=new Set(('Error TypeError SyntaxError AbortError SecurityError NotAllowedError NotFoundError NotReadableError NoModificationAllowedError DataCloneError InvalidStateError TimeoutError UnknownError QuotaExceededError').split(' '));
+for(const key of ['guards','composing','readonly','attachments'])keys.add(key);
 function safe(value,key='',depth=0){
   if(depth>9)return undefined;
   if(value===null||typeof value==='boolean')return value;

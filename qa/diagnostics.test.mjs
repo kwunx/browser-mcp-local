@@ -17,3 +17,9 @@ test('support history and collections are bounded and copies cannot mutate the r
   assert.equal(snapshot.events.at(-1).details.shape.children.length,40);
   snapshot.events.length=0;assert.equal(diagnostics.snapshot().events.length,32);
 });
+test('input guards retain only fixed booleans and attachment counts',()=>{
+  diagnostics.record('adapter',{category:'attachment',guards:{composing:false,readonly:false,attachments:1,
+    path:'/private/file',text:'private text'}});
+  const last=diagnostics.snapshot().events.at(-1).details;
+  assert.deepEqual(last,{category:'attachment',guards:{composing:false,readonly:false,attachments:1}});
+});

@@ -137,7 +137,8 @@
   }
 
   function traceSend(stage, status, category, input, expected, actual = input ? read(input) : '') {
-    const entry = {stage, status, category, expected: textStats(expected), actual: textStats(actual), shape: editorShape(input)};
+    const entry = {stage, status, category, expected: textStats(expected), actual: textStats(actual),
+      shape: editorShape(input), guards: input ? inputGuards(input) : undefined};
     if (JSON.stringify(sendTrace.at(-1)) !== JSON.stringify(entry)) sendTrace.push(entry);
     if (sendTrace.length > 12) sendTrace.shift();
   }
@@ -252,12 +253,20 @@
     return () => listeners.abort();
   }
 
-  function fill(input, text) {
+  function inputGuards(input) {
+    const pastedText = input.closest('form')?.querySelectorAll(
+      'button[aria-label="移除粘贴的文本附件"],button[aria-label="Remove pasted text attachment"]');
+    return {composing, readonly: input.matches(':disabled,[readonly]'),
+      attachments: input.querySelectorAll('img,[contenteditable="false"],[data-lexical-decorator]').length + (pastedText?.length || 0)};
+  }
+
+  async function fill(input, text, check = () => {}, inserted = () => {}) {
     if (input instanceof HTMLTextAreaElement) {
       // Bypass React's instance setter so its normal input listener sees a change.
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
       setter.call(input, text);
       input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      inserted(text);
       return;
     }
     const selection = getSelection();
@@ -275,7 +284,7 @@
         bubbles: true, cancelable: true, inputType: 'insertReplacementText', data: text,
       });
       input.dispatchEvent(event);
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented) { inserted(text); return; }
       // An unhandled event has no browser default. Fall back only while the
       // original editor and draft are intact; never repeat a handled edit.
       if (!input.isConnected || input !== composer() || read(input) !== previous) {
@@ -288,7 +297,35 @@
     const priority = input.style.getPropertyPriority('white-space');
     try {
       input.style.setProperty('white-space', 'pre-wrap', 'important');
-      if (!document.execCommand('insertText', false, text)) throw Error('编辑器不支持自动填入，请手动接管。');
+      // ChatGPT promotes a single large insertText into a pasted-text attachment.
+      // Keep it as ordinary text with small native edits, letting the editor
+      // reconcile between edits. This is one message and still one Send click.
+      const chunkSize = ['chatgpt.com', 'chat.openai.com'].includes(location.hostname) &&
+        input.matches('.ProseMirror,[data-composer-markdown]') ? 3000 : Math.max(1, text.length);
+      let offset = 0;
+      do {
+        let end = Math.min(offset + chunkSize, text.length);
+        if (end < text.length && (/[\uD800-\uDBFF]/.test(text[end - 1]) ||
+            (text[end - 1] === '\r' && text[end] === '\n'))) end--;
+        if (!document.execCommand('insertText', false, text.slice(offset, end))) {
+          throw Error('编辑器不支持自动填入，请手动接管。');
+        }
+        offset = end;
+        const expected = text.slice(0, offset);
+        inserted(expected);
+        if (offset < text.length) {
+          await delay(0);
+          check(expected);
+          const range = selection.rangeCount === 1 ? selection.getRangeAt(0) : null;
+          if (document.activeElement !== input || !range?.collapsed || !input.contains(range.endContainer)) {
+            throw Error('输入焦点已变化，已暂停填入。');
+          }
+          const tail = range.cloneRange();
+          tail.selectNodeContents(input);
+          tail.setStart(range.endContainer, range.endOffset);
+          if (tail.toString()) throw Error('输入位置已变化，已暂停填入。');
+        }
+      } while (offset < text.length);
     } finally {
       // A page input listener may have set a newer style while insertText ran.
       if (input.style.getPropertyValue('white-space') === 'pre-wrap' &&
@@ -367,9 +404,9 @@
         traceSend(stage, 'failed', input !== composer() ? 'editor-replaced' : 'state-changed', input, expected);
         throw Error('会话或编辑器状态发生变化，已暂停。');
       }
-      if (composing || input.matches(':disabled,[readonly]') ||
-          input.querySelector('img,[contenteditable="false"],[data-lexical-decorator]')) {
-        traceSend(stage, 'failed', 'input-blocked', input, expected);
+      const guards = inputGuards(input);
+      if (guards.composing || guards.readonly || guards.attachments) {
+        traceSend(stage, 'failed', guards.composing ? 'composing' : guards.readonly ? 'readonly' : 'attachment', input, expected);
         throw Error('输入框正在编辑或包含附件，请手动接管。');
       }
       const actual = read(input);
@@ -379,7 +416,7 @@
       }
       traceSend(stage, 'ok', 'exact', input, expected, actual);
     }
-    let inserted = false, submitted = false;
+    let inserted = null, submitted = false;
     transmitting = true;
     try {
       check(expectedDraft);
@@ -388,8 +425,7 @@
       check(expectedDraft);
       stage = 'after-fill';
       if (text !== expectedDraft) {
-        fill(input, text);
-        inserted = true;
+        await fill(input, text, check, expected => { inserted = expected; });
         await delay(70);
       }
       check(text);
@@ -436,8 +472,17 @@
           stage === 'after-fill' ? 'fill-failed' : 'send-error', input, stage === 'prefill' || stage === 'focus' ? expectedDraft : text);
       }
       // Roll back only our own unsubmitted fill. Never replace a newer user draft.
-      if (inserted && !submitted && input.isConnected && read(input) === text) {
-        fill(input, expectedDraft);
+      const guards = inputGuards(input);
+      if (inserted !== null && !submitted && input.isConnected && input === composer() && valid() &&
+          document.activeElement === input && !guards.composing && !guards.readonly && !guards.attachments && read(input) === inserted) {
+        try {
+          await fill(input, expectedDraft, expected => {
+            const current = inputGuards(input);
+            if (!valid() || input !== composer() || current.composing || current.readonly || current.attachments || read(input) !== expected) {
+              throw Error('草稿已变化，停止恢复。');
+            }
+          });
+        } catch { /* Preserve the original failure and any newer draft. */ }
       }
       throw error;
     } finally {
