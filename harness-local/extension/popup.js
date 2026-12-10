@@ -14,6 +14,7 @@ const labels = {
   local_office_read:'读取办公文件', local_office_edit:'修改办公文件'
 };
 let selected, root, task, pending, draft = '', screen, transfer = '', manual = false;
+let transferId=0, transferKind='', delivery='ready';
 let logs = [], closed = false, seq = 0, reviewing = false, composerKnown = true, paused = false;
 let pageDiagnostics = {}, site = 'AI 网页', manualReason = '', ownerPicking = false;
 const checks = new Map();
@@ -111,6 +112,7 @@ function show(next, message = '', extra = {}) {
   screen = next;
   const handle = selected || root;
   latestUI={screen, message, logs, draft, name:handle?.name, kind:handle?.kind, transfer,
+    transferKind,delivery,canSendResult:!!task&&!task.running&&!pending&&transferKind==='result'&&['ready','blocked'].includes(delivery),
     needsQuestion:!task, diagnostics:pageDiagnostics, paused, site, support:diagnostics.snapshot(), ...extra};
   uiRevision++;
   render(latestUI, actions); publish();
@@ -142,6 +144,7 @@ function minimize() {
 function invalidate() {
   task = null;
   transfer = '';
+  transferKind='';delivery='ready';
   manual = false;
   manualReason = '';
   paused = false;
@@ -162,11 +165,12 @@ function start(question, byHand = false) {
   if (!root || task || !question.trim()) return;
   task = new Task(question, root);
   task.workspace = new Workspace(root);
-  transfer = task.prompt;
+  setTransfer(task.prompt,'prompt');
   if (byHand) return takeover('请复制下方问题和工具说明，在当前 ' + site + ' 对话中发送。', '');
+  delivery='sending';
   status('busy');
   send({type:'progress',text:'正在发送需求'});
-  send({type:'send', task:task.id, text:transfer, draft:question});
+  send({type:'send', task:task.id, text:transfer, transferId, draft:question});
   show('connected', '正在等待 AI 回复。');
 }
 function checkBinding(active, options = {}) {
@@ -215,19 +219,41 @@ async function decide(yes) {
     }
   }
 }
-function takeover(reason, requestDraft = document.getElementById('request')?.value) {
+function setTransfer(text,kind) {
+  transfer=text;transferKind=kind;transferId++;delivery='ready';
+}
+function announceTransfer() {
+  if(task&&transfer)send({type:'manual-transfer',task:task.id,text:transfer,transferId,kind:transferKind,delivery});
+}
+function takeover(reason, requestDraft = latestUI?.requestDraft ?? document.getElementById('request')?.value) {
   paused = false;
   manual = true;
   manualReason = reason;
+  if(delivery==='sending')delivery='blocked';
+  if(delivery==='submitted')delivery='unknown';
   status('manual', '手动接管');
+  announceTransfer();
   if (!pending) show('manual', reason, {busy:task?.running, requestDraft});
   focus(true);
 }
 
-async function receive(raw, fromManual = false) {
+function sendResult() {
+  if(!manual||!task||task.running||pending||transferKind!=='result'||!['ready','blocked'].includes(delivery))return;
+  manual=false;delivery='sending';
+  status('busy');
+  show('connected','正在将本地工具结果回传给 '+site+'。');
+  send({type:'progress',text:'正在回传结果'});
+  send({type:'send',task:task.id,text:transfer,transferId,continuation:true,summary:'手动处理的本地工具结果'});
+}
+
+async function receive(raw, fromManual = false, continueAutomatically = false) {
   const active = task;
-  if (!active || active.running || manual !== fromManual) return;
+  if (!active || active.running || manual !== fromManual) {
+    if(fromManual&&!pending)show('manual',active?.running?'正在处理上一条请求，请等待。':'当前任务状态已变化，请重新连接后开始任务。',{requestDraft:raw,busy:!!active?.running});
+    return;
+  }
   active.running = true;
+  if(fromManual)show('manual','正在校验并执行本地请求…',{requestDraft:raw,busy:true});
   try {
     const req = await active.parse(raw);
     if (active !== task) return;
@@ -254,16 +280,19 @@ async function receive(raw, fromManual = false) {
     if (active !== task) return;
     const detail = error ? '失败 · ' + error : result.rejected ? '已拒绝' : '已完成';
     logs = [...logs.slice(-79), summary + ' · ' + detail];
-    transfer = '';
-    transfer = active.result(req, result, error);
+    setTransfer(active.result(req, result, error),'result');
     if (manual) {
+      active.running=false;
       status('manual');
-      show('manual', [manualReason,detail].filter(Boolean).join('\n'));
+      announceTransfer();
+      show('manual', [manualReason?'上次暂停原因：'+manualReason:'','本地工具'+(error?'返回错误':'处理完成')+'，结果尚未发送给 '+site+'。'].filter(Boolean).join('\n'),{requestDraft:''});
+      if(continueAutomatically)sendResult();
     } else {
+      delivery='sending';
       status('busy');
       show('connected');
       send({type:'progress',text:'正在回传结果'});
-      send({type:'send', task:active.id, text:transfer, summary:summary + ' · ' + detail});
+      send({type:'send', task:active.id, text:transfer, transferId, summary:summary + ' · ' + detail});
       if (req.tool.startsWith('local_create') || ['local_edit','local_office_edit'].includes(req.tool)) minimize();
     }
   } catch (e) {
@@ -338,7 +367,9 @@ const actions = {
   reject:() => decide(false),
   showManual:() => send({type:'manual-request'}),
   resume:() => send({type:'resume-request'}),
-  manual:raw => task ? receive(raw, true) : start(raw, true),
+  manual:raw => task ? receive(raw, true, true) : start(raw, true),
+  manualOnly:raw => task ? receive(raw, true) : start(raw, true),
+  sendResult,
   async returnHarness() {
     try {
       const tab = await chrome.tabs.update(Number(params.get('tab')), {active:true});
@@ -388,6 +419,16 @@ port.onMessage.addListener(msg => {
     case 'reply': if (task?.id === msg.task) receive(msg.raw); break;
     case 'checked': checks.get(msg.seq)?.(msg.ok); break;
     case 'manual': takeover(msg.reason); break;
+    case 'delivery':
+      if(!task||task.id!==msg.task||transferId!==msg.transferId||!['submitted','sent','blocked','unknown'].includes(msg.status))break;
+      if(['submitted','unknown','sent'].includes(delivery)&&msg.status==='blocked')break;
+      delivery=msg.status;
+      diagnostics.record('delivery',{status:delivery});
+      if(delivery==='sent'&&!manual)show('connected','已发送'+(transferKind==='result'?'工具结果':'需求')+'，正在等待 AI 回复。');
+      else if(manual&&!pending)show('manual',delivery==='submitted'||delivery==='unknown'
+        ?'已尝试发送，但尚未确认是否送达。请核对 '+site+' 对话，扩展不会自动重发。':manualReason,
+        {requestDraft:latestUI?.requestDraft,busy:!!task.running});
+      break;
     case 'pause':
       invalidate();
       paused = true;

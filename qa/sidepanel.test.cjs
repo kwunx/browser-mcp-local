@@ -103,6 +103,21 @@ test('原生侧栏与悬浮球：拖动、后台执行与审批恢复 · '+kind,
   assert.equal(JSON.parse(await page.evaluate(()=>sent[2])).result.written,true);
   assert.equal(await disk(),'approved companion file');
   await page.evaluate(()=>add('assistant','已完成修改。'));await page.waitForTimeout(800);
+  if(kind==='directory') {
+    // Real native-panel controls carry a pasted request to the owner, then
+    // send the result to the model without a second manual copy.
+    await page.locator('textarea').fill('继续读取本地文件');await page.locator('textarea').press('Enter');
+    await page.waitForFunction(()=>sent.length===4);
+    const later=JSON.parse((await page.evaluate(()=>sent[3])).split('\n').find(l=>l.startsWith('{'))).taskId;
+    await evaluate("document.querySelector('[data-action=show-manual]').click()");
+    for(let i=0;i<30;i++){if(await evaluate("!!document.querySelector('#request')"))break;await page.waitForTimeout(100);}
+    const request={version:1,taskId:later,requestId:'r1',tool:'local_read',args:{path:'panel.txt'}};
+    await page.evaluate(request=>add('assistant',JSON.stringify(request)),request);
+    await evaluate(`(()=>{const input=document.querySelector('#request');input.value=${JSON.stringify(JSON.stringify(request))};input.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[data-action=manual]').click()})()`);
+    await page.waitForFunction(()=>sent.length===5);
+    assert.equal(JSON.parse(await page.evaluate(()=>sent[4])).result.text,'approved companion file');
+    await page.evaluate(()=>add('assistant','已完成读取。'));await page.waitForTimeout(800);
+  }
   await evaluate("document.querySelector('[data-action=disconnect]').click()");
   await page.waitForTimeout(300);
   await page.locator('textarea').fill('再次读取本地文件');await page.locator('[data-send]').click();

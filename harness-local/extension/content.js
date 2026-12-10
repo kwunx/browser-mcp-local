@@ -151,11 +151,20 @@
   }
   function valid(binding) {
     if (!binding || link !== binding || !inScope() || stopped) return false;
+    if (binding.manualFirstSendUntil && Date.now() > binding.manualFirstSendUntil) {
+      binding.manualFirstSendUntil = 0;
+      binding.firstSend = false;
+      binding.pendingSession = null;
+    }
     const id = adapter.session();
     if (binding.session) return id === binding.session && location.href === binding.href;
     if (binding.firstSend && id) {
       binding.session = id;
       binding.href = location.href;
+      if (binding.manualFirstSendUntil) {
+        binding.manualFirstSendUntil = 0;
+        binding.firstSend = false;
+      }
       return true;
     }
     if (binding.firstSend) {
@@ -174,10 +183,60 @@
     if (!inScope()) host.remove();
     else place();
   }
+  function setTask(binding, task) {
+    if (binding.task === task) return;
+    binding.unwatch?.();
+    binding.unwatch = null;
+    binding.task = task;
+    binding.transfer = null;
+    binding.delivering = null;
+    binding.submittedPayloads = new Map();
+    binding.manualPayloads = new Set();
+    binding.firstSend = false;
+    binding.manualFirstSendUntil = 0;
+    binding.pendingSession = null;
+  }
+  function transferMatches(record, msg) {
+    return record && record.task === msg.task && record.transferId === msg.transferId && record.text === msg.text;
+  }
+  function rememberTransfer(binding, msg, kind, delivery = 'ready') {
+    if (binding.task !== msg.task || typeof msg.task !== 'string' || typeof msg.text !== 'string' ||
+        !msg.text.length || !Number.isSafeInteger(msg.transferId) || msg.transferId < 1) return null;
+    const previous = binding.transfer;
+    if (previous && msg.transferId < previous.transferId) return null;
+    if (previous?.transferId === msg.transferId) {
+      if (!transferMatches(previous, msg) || previous.kind !== kind) return null;
+      // The owner can re-publish UI state, but cannot downgrade a clicked
+      // payload to ready/blocked and thereby authorize a second submission.
+      if (!previous.submitted) {
+        previous.delivery = delivery;
+        previous.submitted = delivery === 'unknown' || delivery === 'sent';
+      }
+      if (previous.submitted) binding.submittedPayloads.set(previous.text, previous.delivery);
+      return previous;
+    }
+    const prior = binding.submittedPayloads?.get(msg.text);
+    const record = {task: msg.task, transferId: msg.transferId, text: msg.text, kind,
+      delivery: prior || delivery, submitted: !!prior || delivery === 'unknown' || delivery === 'sent',
+      manualConsumed: binding.manualPayloads.has(msg.text)};
+    binding.transfer = record;
+    if (record.submitted) binding.submittedPayloads.set(record.text, record.delivery);
+    return record;
+  }
+  function delivery(binding, record, status) {
+    if (binding !== link || !record) return;
+    if (record.submitted && status === 'blocked') status = 'unknown';
+    record.delivery = status;
+    if (['submitted', 'sent', 'unknown'].includes(status)) {
+      record.submitted = true;
+      binding.submittedPayloads.set(record.text, status);
+    }
+    post({type: 'delivery', task: record.task, transferId: record.transferId, status});
+  }
   function pause() {
     if (!link) return;
     link.unwatch?.();
-    link.task = null;
+    setTask(link, null);
     link.firstSend = false;
     state = 'paused';
     link.step='本地操作已暂停';
@@ -230,19 +289,51 @@
     } catch { if (binding === link) end('扩展连接失败，请刷新页面。', true); }
   }
   async function deliver(binding, msg) {
-    if (!valid(binding) || state === 'paused' || state === 'manual') return;
+    if (!valid(binding) || state === 'paused') return;
     const initial = msg.draft !== undefined;
-    binding.task = msg.task;
+    const continuation = msg.continuation === true;
+    // Duplicate messages while the first attempt is running must not alter its
+    // state, abort its watcher, or create another adapter.send invocation.
+    if (binding.delivering) return;
+    let record;
+    if (continuation) {
+      record = binding.transfer;
+      if (!transferMatches(record, msg) || record.kind !== 'result' || binding.task !== msg.task || !binding.session) {
+        post({type: 'delivery', task: msg.task, transferId: msg.transferId, status: 'blocked'});
+        return manual('无法核实待回传结果，请保留结果并在当前对话中手动发送。');
+      }
+    } else {
+      if (state === 'manual') return;
+      record = rememberTransfer(binding, msg, initial ? 'prompt' : 'result');
+      if (!record) {
+        post({type: 'delivery', task: msg.task, transferId: msg.transferId, status: 'blocked'});
+        return manual('待发送内容与当前任务不匹配，请手动接管。');
+      }
+    }
+    if (record.submitted) {
+      const confirmed = record.delivery === 'sent';
+      delivery(binding, record, confirmed ? 'sent' : 'unknown');
+      if (!confirmed) manual('这份结果已经尝试发送，尚无法确认是否送达。请核对当前对话，不会自动重复发送。');
+      return;
+    }
+    binding.delivering = record;
     binding.hadTask=true;
     state = 'busy';
     binding.firstSend = false;
+    binding.manualFirstSendUntil = 0;
+    binding.unwatch?.();
+    binding.unwatch = null;
     paint();
     const active = () => valid(binding) && binding.task === msg.task && state === 'busy';
+    let clicked = false;
     try {
-      const draft = initial ? msg.draft : '';
-      if (draft !== adapter.read()) throw Error('输入框已有其他草稿，请手动接管。');
+      const current = adapter.read();
+      const draft = continuation && current === msg.text ? msg.text : initial ? msg.draft : '';
+      if (draft !== current) throw Error('输入框已有其他草稿，请手动接管。');
       const user = await adapter.send(msg.text, draft, active, () => {
         binding.firstSend = initial && !binding.session;
+        clicked = true;
+        delivery(binding, record, 'submitted');
       });
       if (binding.firstSend) {
         // ChatGPT can acknowledge a prompt before assigning its /c/ URL.
@@ -255,11 +346,14 @@
       if (!active()) return;
       binding.firstSend = false;
       if (!binding.session) throw Error('无法确定会话，请手动接管。');
+      delivery(binding, record, 'sent');
       if (initial) {
         adapter.fold(user, draft);
         binding.group = null;
         binding.steps = 0;
       } else {
+        if (!Number.isSafeInteger(binding.steps)) binding.steps = 0;
+        if (binding.group === undefined) binding.group = null;
         binding.group = adapter.fold(user, '本地操作 ' + binding.steps + ' 项 · ' + msg.summary, binding.group);
       }
       binding.step='正在等待 AI 回复';paint();
@@ -271,8 +365,11 @@
     } catch (e) {
       if (active()) {
         binding.firstSend = false;
+        delivery(binding, record, clicked ? 'unknown' : 'blocked');
         manual(e.message);
       }
+    } finally {
+      if (binding.delivering === record) binding.delivering = null;
     }
   }
   chrome.runtime.onConnect.addListener(port => {
@@ -302,6 +399,11 @@
         case 'attention': binding.step=state==='approval'?'等待你审批修改':'需要查看工作区';paint(); break;
         case 'progress': binding.step=msg.text;paint(); break;
         case 'send': deliver(binding, msg); break;
+        case 'manual-transfer':
+          if (['prompt', 'result'].includes(msg.kind) && ['ready', 'blocked', 'unknown', 'sent'].includes(msg.delivery)) {
+            rememberTransfer(binding, msg, msg.kind, msg.delivery);
+          }
+          break;
         case 'manual-request': manual('请核实上一条消息是否已发送，再继续处理当前任务。'); break;
         case 'resume-request': resume(); break;
         case 'check':
@@ -324,7 +426,7 @@
           if(state==='paused')binding.step='本地操作已暂停';
           binding.name = msg.name;
           binding.logs = msg.logs;
-          if (msg.task !== undefined) binding.task = msg.task;
+          if (msg.task !== undefined) setTask(binding, msg.task);
           notice = msg.notice || '';
           paint();
           break;
@@ -341,7 +443,20 @@
     check();
     // Our manual protocol itself mentions cloud files. Sending it must preserve
     // the current task; manual mode changes only through the extension controls.
-    if (state === 'paused' || state === 'manual') return false;
+    if (state === 'paused') return false;
+    if (state === 'manual') {
+      const record = link?.transfer;
+      if (record && record.task === link.task && record.text === text && !record.manualConsumed) {
+        record.manualConsumed = true;
+        link.manualPayloads.add(text);
+        if (!link.session) {
+          link.firstSend = true;
+          link.manualFirstSendUntil = Date.now() + 30000;
+        }
+        delivery(link, record, 'submitted');
+      }
+      return false;
+    }
     const intent = adapter.intent(text);
     if (intent === 'cloud') {
       if (link?.name) pause();

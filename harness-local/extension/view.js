@@ -244,11 +244,12 @@ function review(proposal) {
   return section;
 }
 
-function manualControls(transfer, actions, footer, needsQuestion, requestDraft, site) {
+function manualControls(state, actions, footer, site) {
+  const {transfer,needsQuestion,requestDraft,transferKind,delivery,canSendResult}=state;
   const controls = el('div', undefined, 'field');
   if (transfer) {
     const row = el('div', undefined, 'row');
-    const label = el('label', '复制到当前 ' + site + ' 对话');
+    const label = el('label', transferKind==='result'?'本地工具结果':'待发送到 '+site+' 的问题');
     label.htmlFor = 'transfer';
     const result = el('textarea');
     result.id = 'transfer';
@@ -266,6 +267,12 @@ function manualControls(transfer, actions, footer, needsQuestion, requestDraft, 
     }, 'link');
     row.append(label, copy);
     controls.append(row, result);
+    if(transferKind==='result') {
+      controls.append(el('p',['submitted','unknown'].includes(delivery)
+        ?'已尝试发送此结果，但无法确认是否送达。请先核对原对话，避免重复发送。'
+        :delivery==='sent'?'此结果已发送。':'本地处理已完成，AI 收到下面的结果后才能继续回答。','subtle'));
+      if(canSendResult)footer.append(button('send-result','发送结果并继续',actions.sendResult,'primary'));
+    }
   }
   const input = el('textarea');
   input.id = 'request';
@@ -274,11 +281,14 @@ function manualControls(transfer, actions, footer, needsQuestion, requestDraft, 
   input.placeholder = needsQuestion ? '例如，分析这个项目的目录结构' : '粘贴完整的 JSON 工具请求';
   const label = el('label', needsQuestion ? '本地任务需求' : 'AI 返回的工具请求');
   label.htmlFor = input.id;
-  const run = button('manual', needsQuestion ? '生成问题' : '处理请求', () => actions.manual(input.value.trim()), 'primary');
+  const run = button('manual', needsQuestion ? '生成问题' : '处理并回传', () => actions.manual(input.value.trim()), 'primary');
+  const localOnly=!needsQuestion&&actions.manualOnly?button('manual-only','仅在本地处理',()=>actions.manualOnly(input.value.trim()),'link'):null;
   run.disabled = !input.value.trim();
-  input.addEventListener('input', () => { run.disabled = !input.value.trim(); });
+  if(localOnly)localOnly.disabled=!input.value.trim();
+  input.addEventListener('input', () => { run.disabled = !input.value.trim();if(localOnly)localOnly.disabled=run.disabled; });
   controls.append(label, input);
   if (!needsQuestion) footer.append(button('resume', '结束手动任务', actions.resume, 'link first'));
+  if(localOnly)footer.append(localOnly);
   footer.append(button('back', '回到 ' + site, actions.back), run);
   return controls;
 }
@@ -328,8 +338,8 @@ export function render(state, actions) {
     }
     case 'manual':
       content.append(heading('手动接管', '回到对话或切换窗口会保留当前任务和粘贴内容。'));
-      if (!state.needsQuestion) content.append(el('p', '如果 ' + site + ' 已返回 JSON，直接粘贴到下方，点击“处理请求”。尚未发送时，先把上方消息发到当前对话。执行后，将新生成的结果复制回同一对话，继续等待 AI 回复。'));
-      content.append(manualControls(transfer, actions, footer, state.needsQuestion, state.requestDraft, site));
+      if (!state.needsQuestion) content.append(el('p', '将 '+site+' 返回的完整工具 JSON 粘贴到下方，点击“处理并回传”。扩展执行后会尝试发送结果，并继续自动处理；修改仍需审批。若发送失败，结果会保留在这里。'));
+      content.append(manualControls(state, actions, footer, site));
       break;
     case 'error':
       content.append(heading('本地操作已暂停'));

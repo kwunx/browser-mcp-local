@@ -200,7 +200,7 @@ test('单文件授权、草稿保护、手动接管和审批冲突', async t => 
   assert.equal((await sent()).length, 2);
   await popup.locator('#request').fill(JSON.stringify(req('local_edit',
     {path, version:result.version, edits:[{old:'world',new:'new'}]})));
-  await button(popup,'manual').click();
+  await button(popup,'manual-only').click();
   await button(popup,'approve').waitFor();
   await popup.evaluate(() => write('external edit\n'));
   await button(popup,'approve').click();
@@ -257,7 +257,7 @@ test('新会话、第二个工作区和真实云端切换，暂停后仍可手�
   const list = next('local_list',{path:'.'});
   assert.notEqual(list.taskId, req('local_list',{path:'.'}).taskId);
   await popup.locator('#request').fill(JSON.stringify(list));
-  await button(popup,'manual').click();
+  await button(popup,'manual-only').click();
   await popup.waitForFunction(() => document.querySelector('#transfer')?.value.startsWith('{'));
   assert.equal(JSON.parse(await popup.locator('#transfer').inputValue()).result.entries[0].path,'welcome.js');
   await button(popup,'resume').click();
@@ -286,7 +286,7 @@ test('未知编辑器可从页面入口创建手动任务', async t => {
   const transfer = popup.locator('#transfer');
   const req = requests(await transfer.inputValue());
   await popup.locator('#request').fill(JSON.stringify(req('local_read',{path:'welcome.js'})));
-  await button(popup,'manual').click();
+  await button(popup,'manual-only').click();
   await popup.waitForFunction(() => document.querySelector('#transfer')?.value.startsWith('{'));
   assert.equal(JSON.parse(await transfer.inputValue()).result.text, 'hello world\n');
   assert.equal((await sent()).length, 0);
@@ -334,7 +334,7 @@ test('预连接目录后自动发送失败，手动发送协议仍可粘贴 JSON
   await page.keyboard.press('Enter');
   await popup.waitForFunction(async () => (await chrome.windows.getCurrent()).state === 'normal');
   assert.deepEqual(JSON.parse(await popup.locator('#request').inputValue()), list);
-  await button(popup,'manual').click();
+  await button(popup,'manual-only').click();
   await popup.waitForFunction(() => document.querySelector('#transfer')?.value.startsWith('{'));
   const result = await popup.locator('#transfer').inputValue();
   assert.equal(JSON.parse(result).result.entries[0].path,'welcome.js');
@@ -345,10 +345,90 @@ test('预连接目录后自动发送失败，手动发送协议仍可粘贴 JSON
   const read = req('local_read',{path:'welcome.js'});
   await reply(read);
   await popup.locator('#request').fill(JSON.stringify(read));
-  await button(popup,'manual').click();
+  await button(popup,'manual-only').click();
   await popup.waitForFunction(() => document.querySelector('#transfer')?.value.includes('"text"'));
   assert.equal(JSON.parse(await popup.locator('#transfer').inputValue()).result.text,'hello world\n');
   assert.equal(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length,1);
+});
+
+async function failedAutomaticTask(t,once=true,fresh=false) {
+  const f=await setup(t);
+  if(fresh)await f.page.evaluate(()=>{
+    delete document.querySelector('main').dataset.conversationId;
+    document.querySelector('form').addEventListener('submit',()=>{
+      document.querySelector('main').dataset.conversationId='created-after-manual-send';
+      history.pushState({},'',location.pathname+'?conversation=created');
+    },{once:true});
+  });
+  if(!fresh)await f.page.evaluate(once=>{
+    const button=document.querySelector('[data-send]');
+    const block=event=>{if(!event.isTrusted){event.preventDefault();if(once)button.removeEventListener('click',block);}};
+    button.addEventListener('click',block);
+  },once);
+  const popup=await f.open('读取本地项目文件',true);
+  if(fresh)await f.page.locator('[data-send]').evaluate(button=>{button.disabled=true;});
+  await f.grant(popup,'directory');
+  await popup.locator('#request').waitFor();
+  const prompt=await popup.locator('#transfer').inputValue();
+  if(fresh){
+    await f.page.locator('[data-send]').evaluate(button=>{button.disabled=false;});
+    await f.input.fill(prompt);
+  }
+  await f.page.locator('[data-send]').click();
+  assert.equal(await f.waitSent(1),prompt);
+  return {...f,popup,req:requests(prompt)};
+}
+
+test('粘贴 JSON 默认处理并回传，保留新会话任务继续自动读取与审批',async t=>{
+  const f=await failedAutomaticTask(t,true,true);
+  const {popup,page,button,req,reply,waitSent,read}=f;
+  const list=req('local_list',{path:'.'});await reply(list);
+  await popup.locator('#request').fill(JSON.stringify(list));
+  assert.equal(await button(popup,'manual').innerText(),'处理并回传');
+  await button(popup,'manual').click();
+  const listed=JSON.parse(await waitSent(2));
+  assert.equal(listed.taskId,list.taskId);assert.equal(listed.result.entries[0].path,'welcome.js');
+  await reply(req('local_read',{path:'welcome.js'}));
+  const snapshot=JSON.parse(await waitSent(3)).result;
+  assert.equal(snapshot.text,'hello world\n');
+  await reply(req('local_edit',{path:'welcome.js',version:snapshot.version,edits:[{old:'world',new:'continued'}]}));
+  await button(popup,'approve').waitFor();
+  assert.equal(await read(popup),'hello world\n');
+  await button(popup,'approve').click();
+  assert.equal(JSON.parse(await waitSent(4)).result.written,true);
+  assert.equal(await read(popup),'hello continued\n');
+  await reply('文件已读取并修改完成。');
+  await button(popup,'show-manual').waitFor();
+  await page.waitForTimeout(700);
+  assert.equal((await f.sent()).length,4);
+});
+
+test('手动结果可继续发送；有新草稿或发送确认不明时保留结果且不重发',async t=>{
+  const {popup,input,button,req,reply,sent,page}=await failedAutomaticTask(t,false);
+  const request=req('local_read',{path:'welcome.js'});await reply(request);
+  await popup.locator('#request').fill('{bad-json');
+  await button(popup,'manual').click();
+  await popup.waitForFunction(()=>document.querySelector('[role=alert]')?.textContent.includes('完整'));
+  assert.equal(await popup.locator('#request').inputValue(),'{bad-json');
+  await popup.locator('#request').fill(JSON.stringify(request));
+  await button(popup,'manual-only').click();
+  await button(popup,'send-result').waitFor();
+  const result=await popup.locator('#transfer').inputValue();
+  assert.equal(JSON.parse(result).result.text,'hello world\n');
+  await input.fill('用户后来写入的草稿');
+  await button(popup,'send-result').click();
+  await popup.locator('#request').waitFor();
+  assert.equal(await input.inputValue(),'用户后来写入的草稿');
+  assert.equal(await popup.locator('#transfer').inputValue(),result);
+  assert.equal((await sent()).length,1);
+  await input.fill('');
+  await button(popup,'send-result').click();
+  await popup.locator('#request').waitFor();
+  assert.equal(await popup.locator('#transfer').inputValue(),result);
+  assert.match(await popup.locator('[role=alert]').innerText(),/无法确认/);
+  assert.equal(await button(popup,'send-result').count(),0,'unknown delivery must not offer an automatic retry');
+  await page.waitForTimeout(900);
+  assert.equal((await sent()).length,1);
 });
 for (const withTabs of [true, false]) {
 test(`Harness 上游结构自动闭环（${withTabs ? '多视图标签栏' : '单视图无标签栏'}），无手动回填`, async t => {

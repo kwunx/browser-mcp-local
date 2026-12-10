@@ -37,7 +37,7 @@ function send(action,value) {
   },8000);
   pendingActions.set(id,{timer,action});
 }
-const actions=Object.fromEntries(['confirm','chooseAgain','cancel','disconnect','reject','showManual','resume','manual','returnHarness','back'].map(action=>[action,value=>send(action,value)]));
+const actions=Object.fromEntries(['confirm','chooseAgain','cancel','disconnect','reject','showManual','resume','manual','manualOnly','sendResult','returnHarness','back'].map(action=>[action,value=>send(action,value)]));
 actions.pick=async kind=>{
   if(busy || state?.screen!=='pick')return;
   busy=true;localMessage='';
