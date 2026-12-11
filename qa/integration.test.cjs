@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const {launch} = require('./launch.cjs');
+const {drawerControls,until} = require('./drawer-helpers.cjs');
 
 // Only the fixture's match patterns change. No request is sent to the production address.
 const url = 'http://harness.test/auth/cloud/dsh/';
@@ -50,6 +51,7 @@ async function setup(t, html = fixture, pageUrl = url) {
   await page.goto(pageUrl);
   const input = page.locator('textarea,[data-composer-input][contenteditable],[data-composer-input] [contenteditable],#prompt-textarea[contenteditable]');
   const sent = () => page.evaluate(() => window.sent);
+  const grantedNames = new WeakMap();
   const button = (popup, action) => popup.locator('[data-action="' + action + '"]');
   async function open(text, click = false) {
     await input.fill(text);
@@ -62,6 +64,7 @@ async function setup(t, html = fixture, pageUrl = url) {
     return popup;
   }
   async function grant(popup, kind, name = 'welcome.js', binary) {
+    grantedNames.set(popup,name);
     await popup.evaluate(async ({name,binary}) => {
       window.folder = await (await navigator.storage.getDirectory()).getDirectoryHandle('sample', {create:true});
       window.file = await folder.getFileHandle(name, {create:true});
@@ -81,13 +84,24 @@ async function setup(t, html = fixture, pageUrl = url) {
     await page.waitForFunction(size => sent.length >= size, n);
     const all = await sent();
     assert.equal(all.length, n, 'unexpected duplicate send');
-    return all.at(-1);
+    return require('./wire.cjs').payload(all.at(-1));
   }
   async function reply(data, streaming=false) {
     await page.evaluate(({data, streaming}) => add('assistant',
       typeof data === 'string' ? data : JSON.stringify(data), streaming), {data, streaming});
   }
-  const read = popup => popup.evaluate(async () => (await file.getFile()).text());
+  async function read(popup) {
+    // Audit durable fixture bytes independently of the intentionally ephemeral
+    // owner. Disconnect/reload can close it before the next assertion runs.
+    const audit=await context.newPage();
+    try {
+      await audit.goto('chrome-extension://'+id+'/manifest.json');
+      return await audit.evaluate(async name=>{
+        const folder=await (await navigator.storage.getDirectory()).getDirectoryHandle('sample');
+        return (await (await folder.getFileHandle(name)).getFile()).text();
+      },grantedNames.get(popup));
+    } finally { await audit.close(); }
+  }
   async function clickStatus() {
     await page.waitForFunction(() => [...document.body.children].some(el =>
       el.style.getPropertyValue('right') && el.style.getPropertyValue('bottom')));
@@ -98,13 +112,22 @@ async function setup(t, html = fixture, pageUrl = url) {
     });
     await page.mouse.click(point.x,point.y);
   }
-  return {context, page, input, sent, open, grant, waitSent, reply, read, button, clickStatus};
+  return {context, id, page, input, sent, open, grant, waitSent, reply, read, button, clickStatus};
 }
 
 function requests(prompt) {
   const taskId = JSON.parse(prompt.split('\n').find(line => line.startsWith('{"version"'))).taskId;
   let id = 0;
   return (tool, args) => ({version:1, taskId, requestId:'r' + ++id, tool, args});
+}
+
+async function waitDisconnected(page,popup) {
+  const controls=await drawerControls(page.context(),page);
+  try {
+    await until(async()=>({closed:popup.isClosed(),state:await controls.snapshot()}),
+      ({closed,state})=>(closed||state.text.includes('连接已断开'))&&!state.actions.includes('approve'),
+      'revoked grant and no remaining approval');
+  } finally {await controls.close();}
 }
 
 test('离线扩展 · 取消、停止 Worker、自动读搜、逐项审批、追问、切换会话', async t => {
@@ -176,9 +199,7 @@ test('离线扩展 · 取消、停止 Worker、自动读搜、逐项审批、追
   await reply(later('local_edit', {path,version:saved.version,edits:[{old:'hello',new:'hi'}]}));
   await button(popup, 'approve').waitFor();
   await page.locator('main').evaluate(el => { el.dataset.conversationId = 'conv2'; });
-  await button(popup,'return-harness').waitFor();
-  assert.equal(await button(popup,'approve').count(), 0);
-  assert.equal(popup.isClosed(), false);
+  await waitDisconnected(page,popup);
   assert.equal((await sent()).length, 12);
 });
 
@@ -210,8 +231,7 @@ test('单文件授权、草稿保护、手动接管和审批冲突', async t => 
   assert.equal(await input.inputValue(), '尚未发送的草稿');
   await page.reload();
   await page.waitForTimeout(300);
-  await button(popup,'return-harness').waitFor();
-  assert.equal(popup.isClosed(), false);
+  await waitDisconnected(page,popup);
 });
 test('新会话、第二个工作区和真实云端切换，暂停后仍可手动接管', async t => {
   const {context,page,open,grant,input,waitSent,reply,button,read} = await setup(t);
@@ -433,7 +453,7 @@ test('手动结果可继续发送；有新草稿或发送确认不明时保留�
 for (const withTabs of [true, false]) {
 test(`Harness 上游结构自动闭环（${withTabs ? '多视图标签栏' : '单视图无标签栏'}），无手动回填`, async t => {
   const native = fs.readFileSync(path.join(__dirname,'harness-fixture.html'),'utf8');
-  const {context,page,input,open,grant,waitSent,reply,button,read,sent} = await setup(t,native);
+  const {context,id,page,input,open,grant,waitSent,reply,button,read,sent} = await setup(t,native);
   if (!withTabs) await page.locator('[data-conversation-tabs]').evaluate(el => el.remove());
   const popup = await open('看看我的本地文件夹有什么文件？',true);
   await grant(popup,'directory');
@@ -473,10 +493,9 @@ test(`Harness 上游结构自动闭环（${withTabs ? '多视图标签栏' : '�
   await button(popup,'approve').waitFor();
   // Upstream keys the current breadcrumb by session ID while keeping the composer mounted.
   await page.locator('nav > span').evaluate(el => el.replaceWith(el.cloneNode(true)));
-  await button(popup,'return-harness').waitFor();
-  assert.equal(await button(popup,'approve').count(),0);
+  await waitDisconnected(page,popup);
   assert.equal(await read(popup),'hello automatic\n', 'session switch must not write pending edits');
-  assert.equal(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length,1);
+  assert.ok(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length<=1,'no duplicate owner remains');
 });
 }
 for (const layout of ['chatgpt-fixture.html','chatgpt-current-fixture.html']) {
@@ -511,9 +530,8 @@ test(`ChatGPT 官方域名新对话自动授权、工具循环、审批及切换
   await reply(next('local_edit',{path:'welcome.js',version:current.version,edits:[{old:'hello',new:'STOP'}]}));
   await button(popup,'approve').waitFor();
   await page.evaluate(()=>history.pushState({},'','/c/a-different-conversation'));
-  await button(popup,'return-harness').waitFor();
-  assert.equal(await button(popup,'approve').count(),0);
-  assert.equal(context.pages().filter(p=>p.url().startsWith('chrome-extension://')).length,1);
+  await waitDisconnected(page,popup);
+  assert.ok(context.pages().filter(p=>p.url().startsWith('chrome-extension://')).length<=1);
 });
 }
 
@@ -529,8 +547,7 @@ test(`ChatGPT 临时会话未正式绑定时不执行文件工具，离开至 ${
   await page.waitForTimeout(750);
   assert.equal((await sent()).length,1,'no file result before formal conversation binding');
   await page.evaluate(path=>history.pushState({},'',path),destination);
-  await button(popup,'return-harness').waitFor();
-  assert.equal(await button(popup,'approve').count(),0);
+  await waitDisconnected(page,popup);
   assert.equal((await sent()).length,1,'leaving the provisional session must not return file data');
   assert.equal(await read(popup),'hello world\n');
 });

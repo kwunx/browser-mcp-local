@@ -123,7 +123,7 @@ async function setupDrawer(t) {
     await page.waitForFunction(n => sent.length >= n, size);
     const all = await page.evaluate(() => sent);
     assert.equal(all.length, size, 'no duplicate chat sends');
-    return all.at(-1);
+    return require('./wire.cjs').payload(all.at(-1));
   }
   async function reply(data, streaming = false) {
     await page.evaluate(({data,streaming}) => add('assistant', typeof data === 'string' ? data : JSON.stringify(data), streaming), {data,streaming});
@@ -152,8 +152,6 @@ async function setupDrawer(t) {
     await owner.waitForFunction(async () => (await chrome.tabs.getCurrent()).active);
     assert.equal(await owner.evaluate(() => __pickerCalls), 0, 'drawer only focuses the owner');
     await owner.locator('[data-action=pick-' + kind + ']').click();
-    await controls.wait('confirm');
-    await controls.click('confirm');
     await waitSent(1);
     await controls.wait('disconnect');
   }
@@ -161,6 +159,7 @@ async function setupDrawer(t) {
 }
 
 function requests(prompt) {
+  prompt = require('./wire.cjs').payload(prompt);
   const taskId = JSON.parse(prompt.split('\n').find(line => line.startsWith('{"version"'))).taskId;
   let serial = 0;
   return (tool,args) => ({version:1,taskId,requestId:'r' + ++serial,tool,args});

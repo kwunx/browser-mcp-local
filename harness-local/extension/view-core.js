@@ -77,12 +77,15 @@ function privacy(site) {
   return note;
 }
 
-function pickOptions(actions) {
+function pickOptions(actions, state = {}) {
   const options = el('div', undefined, 'options');
-  for (const [kind, label, description] of [
+  for (const [kind, baseLabel, description] of [
     ['directory', '选择文件夹', '浏览整个项目'],
     ['file', '选择文件', '仅访问一个文件']
   ]) {
+    if (!state.pickerInOwner && state.connectOnPick && state.selectionKind && state.selectionKind !== kind) continue;
+    const label = state.pickerInOwner ? (kind === 'directory' ? '授权文件夹' : '授权单个文件') :
+      state.connectOnPick ? (kind === 'directory' ? '选择并连接文件夹' : '选择并连接文件') : baseLabel;
     const choice = button('pick-' + kind, '', () => actions.pick(kind), 'option');
     choice.setAttribute('aria-label', label);
     choice.append(icon(kind), el('span', label), el('small', description));
@@ -318,8 +321,9 @@ function draw(state, actions) {
   switch (screen) {
     case 'pick':
       content.append(heading('访问本地文件', '请选择 AI 在当前对话中可以访问的范围。'),
-        pickOptions(actions), privacy(site));
-      if(state.pickerInOwner)content.append(el('p','浏览器会临时切到文件授权页。选好后自动回到这里，再确认访问范围。','subtle'));
+        pickOptions(actions, state), privacy(site));
+      if(state.pickerInOwner)content.append(el('p','前往授权页选择一次，选好即连接并回到当前对话。读取自动进行，修改前仍逐项审批。','subtle'));
+      else if(state.connectOnPick)content.append(scopeFacts(state.selectionKind));
       if(state.selectionStage) {
         const stages={picker:'正在等待浏览器返回所选文件或目录…',validating:'已选择，正在检查授权范围…',waiting:'正在等待运行页确认选择…',opening:'正在打开文件授权页…',runner:'请在已打开的授权页选择文件或文件夹。'};
         content.append(el('p',stages[state.selectionStage]||'正在处理目录选择…','subtle'));

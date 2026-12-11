@@ -123,7 +123,7 @@ test('owner publishes metadata via the existing document port; hello/bye preserv
   for(const message of f.messages)assertMetadata(message);
 });
 
-test('remote open-picker prepares the existing owner; only its next explicit click selects and confirms',async()=>{
+test('remote open-picker only prepares the owner; explicit select-and-connect grants and returns',async()=>{
   for(const kind of ['file','directory']) {
     const f=fixture();await flush();f.runtime.length=0;
     f.remote({type:'action',action:'pick',value:kind,revision:f.revision,operationId:'forbidden'});await flush();
@@ -132,8 +132,9 @@ test('remote open-picker prepares the existing owner; only its next explicit cli
     assert.equal(f.receipt.status,'accepted');assert.equal(f.state.selectionKind,kind);assert.equal(f.counts.pickers,0);
     assert.ok(f.runtime.some(x=>x.tab===7&&x.active));assert.ok(f.focusedControls.some(x=>x.includes('pick-'+kind)));
     assert.equal(f.portSent.some(x=>x.type==='send'),false);
-    await f.actions.pick(kind);assert.equal(f.state.screen,'confirm');assert.equal(f.portSent.some(x=>x.type==='send'),false);
-    f.actions.confirm();await flush();assert.equal(f.portSent.filter(x=>x.type==='send').length,1);assert.ok(f.runtime.some(x=>x.tab===1&&x.active));
+    assert.equal(f.state.connectOnPick,true);
+    await f.actions.pick(kind);await flush();assert.equal(f.state.screen,'connected');
+    assert.equal(f.portSent.filter(x=>x.type==='send').length,1);assert.ok(f.runtime.some(x=>x.tab===1&&x.active));
     for(const message of f.messages)assertMetadata(message);
   }
 });

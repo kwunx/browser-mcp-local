@@ -6,6 +6,34 @@
 
   let link = null, state = 'idle', notice = '', bypass = false;
   let stopped = false, position=null, dragging=null, dragged=false, staleDrawer=null;
+  let inspectedDraft = '', recoveringDraft = false, userEditedDraft = false;
+  for (const type of ['beforeinput','input']) document.addEventListener(type, event => {
+    if (event.isTrusted && !link && !recoveringDraft && event.target === adapter.composer()) userEditedDraft = true;
+  },true);
+  const fingerprint = async text => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))),
+    byte => byte.toString(16).padStart(2,'0')).join('');
+  async function rememberSent(text) {
+    const wire = adapter.wireText(text), frame = wire.match(/^(`{3,})text\n([\s\S]*)\n\1$/);
+    for (const raw of new Set([text, wire, ...(frame ? [frame[2]] : [])])) {
+      try { await chrome.runtime.sendMessage({type:'remember-sent-draft',fingerprint:await fingerprint(raw)}); }
+      catch { /* Draft cleanup must never change delivery or execution state. */ }
+    }
+  }
+  async function recoverSentDraft() {
+    if (link || stopped || recoveringDraft || userEditedDraft || !inScope()) return;
+    const text = adapter.read();
+    if (!text || text === inspectedDraft || !(text.startsWith('这是本地工作区任务。') ||
+        text.startsWith('{"version":1,"taskId":') || text.startsWith('{"localWorkspaceTask":') || /^`{3,}text\n/.test(text))) return;
+    inspectedDraft = text;
+    const href = location.href;
+    recoveringDraft = true;
+    try {
+      const result = await chrome.runtime.sendMessage({type:'check-sent-draft',fingerprint:await fingerprint(text)});
+      if (result?.known) await adapter.restoreDraft(text, adapter.originalQuestion(text),
+        () => !link && !stopped && !userEditedDraft && inScope() && location.href === href);
+    } catch { /* Preserve an unrecognized or unavailable draft. */ }
+    finally { recoveringDraft = false; }
+  }
   const host = document.createElement('div');
   const shadow = host.attachShadow({mode:'closed'});
   const style = document.createElement('style');
@@ -88,6 +116,15 @@
     if (name) detail('当前对话 · ' + name);
     if (link?.logs?.length) detail(link.logs.slice(-5).join('\n'));
     if (!link) {
+      const oldDraft = adapter.read(), question = adapter.originalQuestion(oldDraft);
+      if (question) {
+        detail('输入框是旧任务的工具说明，可恢复原问题后重新授权。');
+        action('恢复原问题并连接', async () => {
+          const href = location.href;
+          if (await adapter.restoreDraft(oldDraft, question, () => !link && inScope() && location.href === href, true)) open(question);
+          else { notice = '草稿已变化，请在原输入框核对后重新连接。'; paint(); }
+        });
+      }
       action('连接本地文件或文件夹', () => open(adapter.read()));
       if (bypass) action('仅用 ' + WorkspaceSite.label(location.href) + ' 发送', sendPlain);
     } else {
@@ -109,7 +146,7 @@
   chip.onclick = event => {
     if (!event.isTrusted || dragged) {dragged=false;return;}
     if(link?.collapsed)return reveal();
-    if (!link && !notice && !bypass) return open(adapter.read());
+    if (!link && !notice && !bypass && !adapter.originalQuestion(adapter.read())) return open(adapter.read());
     panel.hidden = !panel.hidden;
     paint();
   };
@@ -366,7 +403,7 @@
     let clicked = false;
     try {
       const current = adapter.read();
-      const draft = continuation && current === msg.text ? msg.text : initial ? msg.draft : '';
+      const draft = continuation && (current === msg.text || current === adapter.wireText(msg.text)) ? current : initial ? msg.draft : '';
       if (draft !== current) throw Error('输入框已有其他草稿，请手动接管。');
       const user = await adapter.send(msg.text, draft, active, () => {
         binding.firstSend = initial && !binding.session;
@@ -385,6 +422,12 @@
       binding.firstSend = false;
       if (!binding.session) throw Error('无法确定会话，请手动接管。');
       delivery(binding, record, 'sent');
+      // Fingerprint storage is housekeeping, not part of delivery. In
+      // particular, a user can enter manual mode immediately after this ack;
+      // a slow IndexedDB write must not keep the old transfer marked in flight
+      // and silently drop the next manual continuation.
+      rememberSent(msg.text);
+      if (!active()) return;
       if (initial) {
         adapter.fold(user, draft);
         binding.group = null;
@@ -496,7 +539,7 @@
     if (state === 'paused') return false;
     if (state === 'manual') {
       const record = link?.transfer;
-      if (record && record.task === link.task && record.text === text && !record.manualConsumed) {
+      if (record && record.task === link.task && (record.text === text || adapter.wireText(record.text) === text) && !record.manualConsumed) {
         record.manualConsumed = true;
         link.manualPayloads.add(text);
         if (!link.session) {
@@ -533,5 +576,6 @@
   addEventListener('hashchange', check);
   addEventListener('resize', place);
   setInterval(check, 600);
+  setInterval(recoverSentDraft, 600);
   paint();
 })();

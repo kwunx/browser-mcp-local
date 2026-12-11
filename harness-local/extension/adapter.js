@@ -384,6 +384,66 @@
     return node.querySelector('[data-message-content],[data-message-body]') || node;
   }
 
+  function isLocalPayload(text) {
+    return text.startsWith('这是本地工作区任务。') || text.startsWith('{"localWorkspaceTask":') ||
+      /^\{"version":1,"taskId":"[^"\n]+","requestId":/.test(text);
+  }
+
+  function literalJSON(value) {
+    // JSON Unicode escapes retain the exact logical string while keeping rich
+    // editors from autolinking URLs or interpreting Markdown inside file data.
+    // Encode string tokens only: JSON arrays/objects and metadata stay valid.
+    return JSON.stringify(value).replace(/"(?:[^"\\]|\\.)*"/g, token => {
+      const string = JSON.parse(token);
+      return '"' + Array.from(string, char => /[\\"`*_[\]()~<>#!&/]/.test(char)
+        ? '\\u' + char.charCodeAt(0).toString(16).padStart(4,'0')
+        : JSON.stringify(char).slice(1,-1)).join('') + '"';
+    });
+  }
+
+  // ChatGPT serializes unfenced rich user messages back to Markdown. In a JSON
+  // string this can escape parentheses or add link wrappers, so the displayed
+  // text is no longer the submitted payload. A literal fence preserves every
+  // character without guessing how to reverse that lossy transformation.
+  function wireText(text) {
+    if (!['chatgpt.com','chat.openai.com'].includes(location.hostname) || !isLocalPayload(text)) return text;
+    let value;
+    if (text.startsWith('这是本地工作区任务。')) value = {localWorkspaceTask:text};
+    else { try { value = JSON.parse(text); } catch { return text; } }
+    text = literalJSON(value);
+    const runs = text.match(/`+/g) || [];
+    const fence = '`'.repeat(runs.reduce((length,run) => Math.max(length,run.length + 1),3));
+    return fence + 'text\n' + text + '\n' + fence;
+  }
+
+  function originalQuestion(text) {
+    const frame = text.match(/^(`{3,})text\n([\s\S]*)\n\1$/);
+    if (frame) text = frame[2];
+    try { const envelope = JSON.parse(text); if (typeof envelope.localWorkspaceTask === 'string') text = envelope.localWorkspaceTask; } catch { /* Legacy plain protocol. */ }
+    if (!text.startsWith('这是本地工作区任务。')) return '';
+    const marker = '\n用户需求：', at = text.indexOf(marker);
+    return at < 0 ? '' : text.slice(at + marker.length);
+  }
+
+  async function restoreDraft(expected, replacement, valid, userRequested = false) {
+    const input = composer(), href = location.href;
+    if (!input || transmitting || !valid() || read(input) !== expected || busy()) return false;
+    // Do not move focus away from another editor or interrupt a user action.
+    if (!userRequested && document.activeElement && document.activeElement !== document.body && document.activeElement !== input) return false;
+    function check(value) {
+      const guards = inputGuards(input);
+      if (!valid() || href !== location.href || composer() !== input || read(input) !== value ||
+          guards.composing || guards.readonly || guards.attachments) throw Error('草稿已变化，停止恢复。');
+    }
+    try {
+      check(expected);
+      input.focus({preventScroll:true});
+      await fill(input, replacement, check);
+      check(replacement);
+      return true;
+    } catch { return false; }
+  }
+
   function matchesText(node, text) {
     const content = body(node);
     if (!content) return false;
@@ -392,11 +452,20 @@
     const clean = content.cloneNode(true);
     for (const control of clean.querySelectorAll('button,[data-markdown-copy="exclude"],[data-thread-find-skip]')) control.remove();
     const values = [clean.textContent, editorText(clean), content.innerText];
-    if (values.some(value => value?.trim() === text.trim())) return true;
+    const expected = [text, wireText(text)];
+    if (values.some(value => expected.some(raw => value?.trim() === raw.trim()))) return true;
+    const frame = text.match(/^(`{3,})text\n([\s\S]*)\n\1$/);
+    if (frame && ['chatgpt.com','chat.openai.com'].includes(location.hostname)) {
+      // The current site sometimes renders the fence, sometimes a real code
+      // block. Accept only the one explicitly marked literal block containing
+      // the entire exact payload, with no additional message text outside it.
+      const blocks = clean.querySelectorAll('pre[data-markdown-copy="code-block"] > code[data-language="text"][data-markdown-copy-content="true"]');
+      if (blocks.length === 1 && clean.textContent === blocks[0].textContent && blocks[0].textContent === frame[2]) return true;
+    }
     // Rich editors may render protocol paragraphs with extra blank lines.
     // JSON-escaped file contents remain unchanged by this display normalization.
-    const protocol = text.startsWith('这是本地工作区任务。') || text.startsWith('{"version":1,"taskId":');
-    return protocol && values.some(value => value?.trim().replace(/\n{2,}/g, '\n') === text.trim().replace(/\n{2,}/g, '\n'));
+    const protocol = isLocalPayload(frame ? frame[2] : text);
+    return protocol && values.some(value => expected.some(raw => value?.trim().replace(/\n{2,}/g, '\n') === raw.trim().replace(/\n{2,}/g, '\n')));
   }
 
   function busy() {
@@ -404,6 +473,7 @@
   }
 
   async function send(text, expectedDraft, valid, beforeClick) {
+    text = wireText(text);
     if (transmitting) {
       traceSend('prefill', 'failed', 'send-active', composer(), expectedDraft);
       throw Error('已有消息正在发送。');
@@ -540,8 +610,8 @@
 
   // Fail closed for unidentified roles, partial streams and replaced histories.
   function watchReply(onReply, onError, userMessage) {
-    const deadline = Date.now() + 180000;
-    let candidate, lastText, since;
+    const started = Date.now();
+    let candidate, lastText, since, observedReply, observedText, lastProgress = started;
     const timer = setInterval(check, 150);
     function stop() { clearInterval(timer); }
     function fail(message) {
@@ -549,7 +619,7 @@
       onError(Error(message));
     }
     function check() {
-      if (Date.now() > deadline) return fail('无法确认 AI 回复已结束，请手动接管。');
+      const now = Date.now();
       const thread = timeline();
       const anchor = thread.indexOf(userMessage);
       if (anchor < 0) return fail('原问题已离开当前对话，请重新连接。');
@@ -558,19 +628,25 @@
         return fail('对话出现额外消息，已暂停本地操作。');
       }
       const reply = next.at(-1);
-      if (!reply || next.some(node => !complete(node))) {
-        candidate = null;
-        return;
-      }
       const text = next.map(rawText).join('\n\n');
-      if (!text) return;
-      if (candidate !== reply || lastText !== text) {
-        candidate = reply;
-        lastText = text;
-        since = Date.now();
-      } else if (Date.now() - since >= 450) {
-        stop();
-        onReply(text, next);
+      if (observedReply !== reply || observedText !== text) {
+        observedReply = reply; observedText = text; lastProgress = now;
+      }
+      const settled = reply && text && next.every(complete);
+      if (settled) {
+        if (candidate !== reply || lastText !== text) {
+          candidate = reply; lastText = text; since = now;
+        } else if (now - since >= 450) {
+          stop(); onReply(text, next);
+        }
+      } else {
+        candidate = null;
+        // A long normal answer or reasoning phase can exceed three minutes.
+        // An observed completed reply wins over a late background timer; text
+        // and explicit completion are still required before any tool executes.
+        if (now - started > 15 * 60000 || (!busy() && now - lastProgress > 180000)) {
+          fail('AI 回复长时间没有进展或未能完成，请检查当前对话后继续。');
+        }
       }
     }
     check();
@@ -601,5 +677,6 @@
     return details;
   }
 
-  globalThis.HarnessAdapter = { composer, read, session, pendingSession, onSend, send, watchReply, fold, intent, diagnostics, diagnosticTrace };
+  globalThis.HarnessAdapter = { composer, read, session, pendingSession, onSend, send, watchReply, fold, intent, diagnostics, diagnosticTrace,
+    wireText, originalQuestion, restoreDraft };
 })();

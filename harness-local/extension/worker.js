@@ -1,7 +1,14 @@
-importScripts('sites.js');
+importScripts('sites.js', 'sent-drafts.js');
 const entry='index.html';
 let opening=false;
 chrome.runtime.onMessage.addListener((msg,sender,respond)=>{
+  if (['remember-sent-draft','check-sent-draft'].includes(msg?.type)) {
+    if (!sender.tab || sender.frameId !== 0 || sender.id !== chrome.runtime.id ||
+        !WorkspaceSite.allowed(sender.url) || !/^[a-f0-9]{64}$/.test(msg.fingerprint)) return;
+    SentDrafts.run(new URL(sender.url).origin, msg.fingerprint, msg.type === 'remember-sent-draft')
+      .then(known => respond({known}), () => respond({known:false}));
+    return true;
+  }
   if(!['open','reveal'].includes(msg?.type)||!sender.tab||sender.frameId!==0||sender.id!==chrome.runtime.id||
     !WorkspaceSite.allowed(sender.url)||!/^[a-f0-9]{32}$/.test(msg.key))return;
   if(opening){respond({error:'本地工作区正在打开。'});return;}

@@ -18,7 +18,7 @@ async function assertOrdinaryOwner(h) {
 }
 
 for (const kind of ['file','directory']) {
-  test('默认扩展网页抽屉 · closed Shadow DOM 与二次选择授权 · ' + kind, {timeout:45000}, async t => {
+  test('默认扩展网页抽屉 · 明示授权后选择即连接，取消不授权 · ' + kind, {timeout:45000}, async t => {
     const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../harness-local/extension/manifest.json')));
     assert.ok(!manifest.permissions?.includes('sidePanel'), 'default manifest has no native sidePanel permission');
     assert.equal(manifest.side_panel, undefined, 'default manifest has no native side panel');
@@ -47,16 +47,11 @@ for (const kind of ['file','directory']) {
     await h.controls.click('pick-' + kind);
     await owner.waitForFunction(async () => (await chrome.tabs.getCurrent()).active);
     await owner.locator('[data-action=pick-' + kind + ']').click();
-    await owner.locator('[data-action=confirm]').waitFor();
     await h.page.waitForFunction(() => document.visibilityState === 'visible');
-    assert.equal(await owner.evaluate(async () => (await chrome.tabs.getCurrent()).active), false, 'picker returns to chat before granting access');
-    await h.controls.wait('confirm');
-    assert.match((await h.controls.snapshot()).text, /确认本地访问/);
-    assert.equal(await h.page.evaluate(() => sent.length), 0, 'successful selection still awaits confirmation');
+    assert.equal(await owner.evaluate(async () => (await chrome.tabs.getCurrent()).active), false, 'successful explicit selection returns to chat');
     assert.deepEqual(await owner.evaluate(() => __pickerGestures), [true,true], 'native pickers retain a fresh trusted owner gesture');
-    if (kind === 'file') { await owner.bringToFront(); await owner.locator('[data-action=confirm]').click(); }
-    else await h.controls.click('confirm');
     assert.match(await h.waitSent(1), /读取本地文件$/);
+    assert.equal((await h.controls.snapshot()).actions.includes('confirm'), false, 'no redundant confirmation after select-and-connect');
     await h.page.waitForFunction(() => document.visibilityState === 'visible');
     assert.equal(await owner.evaluate(async () => (await chrome.tabs.getCurrent()).active), false, 'confirmation returns focus to the original chat');
     await h.controls.wait('disconnect');
@@ -110,6 +105,11 @@ test('网页抽屉 · 收起后自动读取、拖动悬浮球、恢复同一审�
 test('网页抽屉 · 手动 JSON 自动回传、断开重连与 owner 关闭提示', {timeout:45000}, async t => {
   const h = await setupDrawer(t);
   const owner = await h.open();
+  const worker=h.context.serviceWorkers().find(worker=>worker.url().startsWith('chrome-extension://'+h.id+'/'));
+  await worker.evaluate(()=>{
+    const run=SentDrafts.run;
+    SentDrafts.run=async (...args)=>{await new Promise(resolve=>setTimeout(resolve,2000));return run(...args);};
+  });
   await h.grant(owner, 'directory');
   const req = requests(await h.page.evaluate(() => sent[0]));
   await h.controls.click('show-manual');
@@ -197,7 +197,8 @@ test('网页抽屉 · 长文件结果回传到 ChatGPT 正文，继续下一次�
     });
     document.querySelector('form').onsubmit = event => {
       event.preventDefault();
-      sent.push(input.textContent);add('user',input.textContent);input.textContent = '';
+      const text = input.innerText;
+      sent.push(text);add('user',text);input.textContent = '';
     };
   });
   await h.reply(req('local_read', {path:'drawer.txt'}));

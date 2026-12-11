@@ -53,7 +53,7 @@ function sameApproval(item,revision) {
 async function preparePicker(kind,revision) {
   if(closed||screen!=='pick'||ownerPicking||revision!==uiRevision||!['file','directory'].includes(kind))return false;
   returnAfterGrant=true;
-  show('pick','请在此页点击“'+(kind==='directory'?'选择文件夹':'选择文件')+'”。选好后将自动回到原对话，在右侧确认访问范围。',
+  show('pick','请点击“'+(kind==='directory'?'选择并连接文件夹':'选择并连接文件')+'”。选好后自动连接，并返回原对话继续。',
     {selectionKind:kind,selectionNotice:'此页只用于浏览器文件授权；后续操作继续在原对话右侧完成。'});
   const prepared=uiRevision;
   await focusOwner();
@@ -172,7 +172,7 @@ async function focusOwner() {
 function show(next, message = '', extra = {}) {
   screen = next;
   const handle = selected || root;
-  latestUI={screen, message, logs, draft, name:handle?.name, kind:handle?.kind, transfer,
+  latestUI={screen, message, logs, draft, connectOnPick:side&&returnAfterGrant, name:handle?.name, kind:handle?.kind, transfer,
     transferKind,delivery,canSendResult:!!task&&!task.running&&!pending&&transferKind==='result'&&['ready','blocked'].includes(delivery),
     needsQuestion:!task, diagnostics:pageDiagnostics, paused, site, requiresWriteGrant:screen==='approval'&&pending?.requiresWriteGrant!==false, support:diagnostics.snapshot(), ...extra};
   uiRevision++;
@@ -412,6 +412,10 @@ const actions = {
       validateSelection(picked);
       selected = picked;
       diagnostics.record('owner-picker',{status:'accepted',kind,revision:uiRevision});
+      // The owner button explicitly says "select and connect", next to the
+      // scope/sharing notice. Only this trusted click can open the system
+      // picker; remote focus/selection intent alone never establishes a grant.
+      if (side && returnAfterGrant) { actions.confirm(); return; }
       show('confirm');
       if(returnAfterGrant) await returnToChat().catch(()=>{
         if(!closed&&screen==='confirm')show('confirm','文件已选好，但无法自动返回原对话。请手动切回原聊天标签页，在右侧确认访问范围。');
