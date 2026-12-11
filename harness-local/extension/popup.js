@@ -9,6 +9,7 @@ const port = chrome.tabs.connect(Number(params.get('tab')), {
   name:params.get('key'), ...(params.has('doc') ? {documentId:params.get('doc')} : {frameId:0})
 });
 const labels = {
+  local_overview:'目录概览',local_read_many:'批量读取',
   local_read:'读取', local_search:'搜索', local_list:'查看目录', local_edit:'修改',
   local_create_file:'新建文件', local_create_directory:'新建文件夹',
   local_office_read:'读取办公文件', local_office_edit:'修改办公文件'
@@ -223,12 +224,50 @@ function finish(type) {
   ui.close(); window.close();
 }
 
-function start(question, byHand = false) {
+async function start(question, byHand = false) {
   if (!root || task || !question.trim()) return;
   task = new Task(question, root);
   task.workspace = new Workspace(root);
-  setTransfer(task.prompt,'prompt');
-  if (byHand) return takeover('请复制下方问题和工具说明，在当前 ' + site + ' 对话中发送。', '');
+  if (byHand) {setTransfer(task.prompt,'prompt');return takeover('请复制下方问题和工具说明，在当前 ' + site + ' 对话中发送。', '');}
+  const active=task;
+  if(typeof active.setContext==='function') {
+    active.running=true;active.preparing=true;
+    status('busy');show('connected','正在本地准备目录概览和相关资料…');
+    send({type:'prepare',task:active.id,draft:question});
+    try {
+      const results=[];
+      const prepare=async(tool,args,id)=>{
+        const req=await active.parse(JSON.stringify({version:1,taskId:active.id,requestId:id,tool,args}));
+        send({type:'progress',text:tool==='local_overview'?'正在本地建立目录概览':'正在预读相关文件'});
+        let result,error;
+        try {
+          result=await active.workspace.run(tool,args,{approve:()=>{throw Error('准备阶段只允许读取。');},guard:options=>checkBinding(active,options)});
+        } catch(failure) {if(failure.fatal)throw failure;error=failure.message;}
+        results.push(active.result(req,result,error));
+        logs=[...logs.slice(-79),labels[tool]+' · '+(args.path||args.paths.join('、'))+' · '+(error?'未读取': '已完成')];
+        return result;
+      };
+      if(root.kind==='directory') {
+        const overview=await prepare('local_overview',{path:'.'},'ctx-1');
+        const candidates=question.match(/[\p{L}\p{N}_.-]+(?:\/[\p{L}\p{N}_.-]+)+/gu)||[];
+        const named=candidates.filter(path=>/\.[a-z0-9]+$/i.test(path));
+        const known=(overview?.entries||[]).filter(entry=>entry.kind==='file'&&question.includes(entry.path)).map(entry=>entry.path);
+        const paths=[...new Set(known.length?known:named.length?named:overview?.suggestedReads||[])].slice(0,3);
+        if(paths.length)await prepare('local_read_many',{paths},'ctx-2');
+      } else await prepare(/\.(?:docx|xlsx|pptx)$/i.test(root.name)?'local_office_read':'local_read',{path:root.name},'ctx-1');
+      await checkBinding(active);
+      if(active!==task)return;
+      active.setContext(results);
+    } catch(error) {
+      if(active!==task||closed)return;
+      invalidate();
+      if(error.fatal&&!error.preparation){root=null;status('opening');show('error',error.message);}
+      else {status('connected');show('connected','本地准备已停止，尚未发送资料。请核对原输入框后重新提问。');}
+      return;
+    } finally {active.running=false;active.preparing=false;}
+  }
+  if(active!==task||closed)return;
+  setTransfer(active.prompt,'prompt');
   delivery='sending';
   status('busy');
   send({type:'progress',text:'正在发送需求'});
@@ -245,9 +284,9 @@ function checkBinding(active, options = {}) {
       clearTimeout(timer);
       checks.delete(key);
       if (ok && task === active) resolve();
-      else reject(fatal('无法核实当前会话，请重新连接。'));
+      else reject(Object.assign(fatal('无法核实当前会话或原需求草稿。'),{preparation:!!active.preparing}));
     });
-    send({type:'check', seq:key, task:active.id});
+    send({type:'check', seq:key, task:active.id,...(active.preparing?{phase:'prepare'}:{})});
   });
 }
 async function ask(active, proposal) {
@@ -313,6 +352,18 @@ function sendResult() {
   send({type:'send',task:task.id,text:transfer,transferId,continuation:true,summary:'手动处理的本地工具结果'});
 }
 
+function correctRoute(id) {
+  if(!task||task.id!==id||task.running||manual||pending)return;
+  try {
+    setTransfer(task.correction(),'result');delivery='sending';
+    diagnostics.record('delivery',{status:'correcting'});
+    logs=[...logs.slice(-79),'已识别 Harness 云端工具误用，正在纠正调用通道'];
+    status('busy');show('connected','已停止当前网页生成，正在引导 AI 使用已有本地资料。');
+    send({type:'progress',text:'正在纠正本地调用通道'});
+    send({type:'send',task:task.id,text:transfer,transferId,summary:'本地调用通道纠正'});
+  } catch(error) {takeover(error.message);}
+}
+
 async function receive(raw, fromManual = false, continueAutomatically = false) {
   const active = task;
   if (!active || active.running || manual !== fromManual) {
@@ -331,12 +382,13 @@ async function receive(raw, fromManual = false, continueAutomatically = false) {
       show('connected');
       return;
     }
-    const summary = labels[req.tool] + ' · ' + req.args.path;
+    const summary = labels[req.tool] + ' · ' + (req.args.path||req.args.paths?.join('、'));
     send({type:'progress',text:'正在'+summary});
     if (!manual) send({type:'fold',summary});
     let result, error;
     try {
       result = await active.workspace.run(req.tool, req.args, {
+        cached:active.cached?.(req),
         approve:proposal => ask(active, proposal),
         guard:options => checkBinding(active, options)
       });
@@ -513,6 +565,7 @@ port.onMessage.addListener(msg => {
     case 'replace': chooseAgain(); break;
     case 'start': start(msg.draft); break;
     case 'reply': if (task?.id === msg.task) receive(msg.raw); break;
+    case 'misroute': correctRoute(msg.task); break;
     case 'checked': checks.get(msg.seq)?.(msg.ok); break;
     case 'manual': takeover(msg.reason); break;
     case 'delivery':

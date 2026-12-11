@@ -268,6 +268,7 @@
     binding.firstSend = false;
     binding.manualFirstSendUntil = 0;
     binding.pendingSession = null;
+    binding.preparing=false;binding.preparationDraft=undefined;
   }
   function transferMatches(record, msg) {
     return record && record.task === msg.task && record.transferId === msg.transferId && record.text === msg.text;
@@ -392,6 +393,7 @@
       return;
     }
     binding.delivering = record;
+    binding.preparing=false;
     binding.hadTask=true;
     state = 'busy';
     binding.firstSend = false;
@@ -412,7 +414,9 @@
       });
       if (binding.firstSend) {
         // ChatGPT can acknowledge a prompt before assigning its /c/ URL.
-        // Do not start reading files until the formal session has been bound.
+        // Do not accept model-issued file requests before the formal session.
+        // Explicitly authorized local preparation is bound to the original
+        // document and unchanged draft before this initial send.
         const deadline = Date.now() + 30000;
         while (active() && !binding.session && Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 100));
@@ -442,7 +446,18 @@
         if (!active()) return;
         binding.lastReply = Array.isArray(element) ? element : [element];
         post({type:'reply', task:msg.task, raw});
-      }, e => { if (active()) manual(e.message); }, user);
+      }, async e => {
+        if(!active())return;
+        if(e.code!=='cloud-tool')return manual(e.message);
+        binding.step='正在纠正 Harness 云端工具调用';paint();
+        try {
+          if(!await adapter.stopCloudTurn(active,user)) {
+            if(active())manual('检测到 Harness 云端工具调用，但未能停止当前生成。请先在网页停止生成，再继续当前任务。');
+            return;
+          }
+          if(active())post({type:'misroute',task:msg.task});
+        } catch {if(active())manual('未能安全纠正 Harness 工具通道，已保留本地资料和草稿。');}
+      }, user);
     } catch (e) {
       if (active()) {
         binding.firstSend = false;
@@ -491,6 +506,12 @@
           binding.step=state==='approval'?'等待你审批修改':'需要查看工作区';
           if(binding.drawer&&!binding.collapsed)binding.drawer.show();paint();break;
         case 'progress': binding.step=msg.text;paint(); break;
+        case 'prepare':
+          if(binding.task===msg.task&&state==='busy'&&!binding.transfer&&!binding.delivering&&
+              typeof msg.draft==='string'&&adapter.readyDraft(msg.draft)) {
+            binding.preparing=true;binding.preparationDraft=msg.draft;
+          }
+          break;
         case 'send': deliver(binding, msg); break;
         case 'manual-transfer':
           if (['prompt', 'result'].includes(msg.kind) && ['ready', 'blocked', 'unknown', 'sent'].includes(msg.delivery)) {
@@ -501,7 +522,9 @@
         case 'resume-request': resume(); break;
         case 'check':
           post({type:'checked', seq:msg.seq, ok:binding.task === msg.task &&
-            (state === 'manual' || (!!binding.session && ['busy','approval'].includes(state)))});
+            (msg.phase==='prepare' ? binding.preparing&&state==='busy'&&!binding.transfer&&
+              adapter.readyDraft(binding.preparationDraft) :
+              state === 'manual' || (!!binding.session && ['busy','approval'].includes(state)))});
           break;
         case 'fold':
           if (binding.lastReply) {

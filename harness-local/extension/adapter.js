@@ -93,6 +93,13 @@
     return {editor: !!input, sendButton: !!input && !!sender(input), session: !!session()};
   }
 
+  function readyDraft(text) {
+    const input=composer();
+    if(!input||read(input)!==text||busy())return false;
+    const guards=inputGuards(input);
+    return !guards.composing&&!guards.readonly&&!guards.attachments;
+  }
+
   // This trace is safe to copy out of an intranet page: never retain text,
   // attributes, URLs, session identifiers, error messages, or character samples.
   function textStats(text) {
@@ -468,8 +475,57 @@
     return protocol && values.some(value => expected.some(raw => value?.trim().replace(/\n{2,}/g, '\n') === raw.trim().replace(/\n{2,}/g, '\n')));
   }
 
+  function expandSubmittedPreview(node,text) {
+    if(!['chatgpt.com','chat.openai.com'].includes(location.hostname)||!node.matches(chatgptUser))return;
+    const content=body(node);
+    if(!content)return;
+    const buttons=[...node.querySelectorAll('button[aria-expanded="false"][data-markdown-copy="exclude"][data-thread-find-skip="true"]')]
+      .filter(button=>visible(button)&&!button.matches(':disabled,[aria-disabled="true"]')&&/^(?:显示更多|展开|show more)$/i.test(button.textContent.trim()));
+    if(buttons.length!==1)return;
+    const clean=content.cloneNode(true);
+    for(const control of clean.querySelectorAll('button,[data-markdown-copy="exclude"],[data-thread-find-skip]'))control.remove();
+    const expected=text.trim();
+    if(![clean.textContent,editorText(clean)].some(value=>{
+      const preview=value?.trimEnd();
+      return preview?.length>=100&&preview.length<expected.length&&expected.startsWith(preview);
+    }))return;
+    // Current ChatGPT physically omits the tail of long user messages until
+    // expanded. This reveals only our new submission; a prefix never counts
+    // as delivery. The ordinary exact comparison still checks the full body.
+    buttons[0].click();
+    return true;
+  }
+
   function busy() {
     return [...document.querySelectorAll(generating)].some(visible);
+  }
+
+  function cloudToolsAfter(user) {
+    if(!user||['chatgpt.com','chat.openai.com'].includes(location.hostname)||!user.matches(nativeUser))return [];
+    const flow=user.closest('[data-chat-flow]')||user.parentElement;
+    if(!flow)return [];
+    // Public upstream ChatNodeSeat/ToolRow markers (da0d9842). Inspect only
+    // actual tool-call seats after our acknowledged prompt, never JSON/text
+    // quoted in an assistant answer, file body, or an earlier conversation.
+    return [...flow.querySelectorAll('[data-chat-flow-kind="tool-call"] [data-tool][data-state]')].filter(card=>{
+      if(card.closest('[data-text-interaction-source],[data-message-bubble]')||
+          !(user.compareDocumentPosition(card)&Node.DOCUMENT_POSITION_FOLLOWING))return false;
+      const variant=card.getAttribute('data-variant'),name=card.getAttribute('data-tool');
+      return ['bash','read','search','write','edit','code'].includes(variant)||
+        /^(?:bash|pwsh|echo|read|write|edit|grep|glob|apply_patch|run_code|exec_command|local_(?:list|read|read_many|overview|search|edit|create_file|create_directory|office_read|office_edit))$/.test(name);
+    });
+  }
+
+  async function stopCloudTurn(valid,user) {
+    if(!valid())return false;
+    const activeTools=()=>cloudToolsAfter(user).some(card=>!['ok','error','stopped'].includes(card.getAttribute('data-state')));
+    if(!busy()&&!activeTools())return true;
+    const buttons=[...new Set(document.querySelectorAll(generating))].filter(node=>visible(node)&&node.matches('button,[role="button"]'));
+    if(buttons.length!==1||buttons[0].matches(':disabled,[aria-disabled="true"]'))return false;
+    buttons[0].click();
+    const until=Date.now()+5000;
+    while(valid()&&(busy()||activeTools())&&Date.now()<until)await delay(80);
+    return valid()&&!busy()&&!activeTools();
   }
 
   async function send(text, expectedDraft, valid, beforeClick) {
@@ -532,6 +588,7 @@
         throw Error('发送按钮不可用，请检查输入框并手动接管。');
       }
       const previous = new Set(timeline());
+      const expanded=new WeakSet();
       beforeClick?.();
       submitted = true;
       stage = 'ack';
@@ -547,9 +604,12 @@
         }
         const thread = timeline();
         const candidate = thread.findLast(node => author(node) === 'user');
-        if (candidate && !previous.has(candidate) && matchesText(candidate, text)) {
-          traceSend(stage, 'ok', 'ack-confirmed', input, text);
-          return candidate;
+        if (candidate && !previous.has(candidate)) {
+          if(matchesText(candidate, text)) {
+            traceSend(stage, 'ok', 'ack-confirmed', input, text);
+            return candidate;
+          }
+          if(!expanded.has(candidate)&&expandSubmittedPreview(candidate,text))expanded.add(candidate);
         }
         await delay(80);
       } while (Date.now() < deadline);
@@ -627,6 +687,9 @@
       if (next.some(node => author(node) !== 'assistant')) {
         return fail('对话出现额外消息，已暂停本地操作。');
       }
+      if(cloudToolsAfter(userMessage).length) {
+        stop();onError(Object.assign(Error('检测到 Harness 使用云端文件或命令工具，正在纠正本地调用通道。'),{code:'cloud-tool'}));return;
+      }
       const reply = next.at(-1);
       const text = next.map(rawText).join('\n\n');
       if (observedReply !== reply || observedText !== text) {
@@ -678,5 +741,5 @@
   }
 
   globalThis.HarnessAdapter = { composer, read, session, pendingSession, onSend, send, watchReply, fold, intent, diagnostics, diagnosticTrace,
-    wireText, originalQuestion, restoreDraft };
+    wireText, originalQuestion, restoreDraft, readyDraft, stopCloudTurn };
 })();

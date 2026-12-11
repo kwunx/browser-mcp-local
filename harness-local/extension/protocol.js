@@ -3,6 +3,8 @@ import {officeFormat} from './files.js';
 const encoder = new TextEncoder();
 const maxTransfer = 128 * 1024;
 const tools = {
+  local_overview: ['path','depth?','limit?','cursor?','query?'],
+  local_read_many: ['paths'],
   local_list: ['path', 'offset?'],
   local_read: ['path', 'startLine?', 'endLine?'],
   local_search: ['path', 'query'],
@@ -25,8 +27,11 @@ function validateArgs(tool, args) {
   if (!Object.hasOwn(tools, tool)) throw Error('未知的本地工具。');
   fields(args, tools[tool]);
   for (const [key, value] of Object.entries(args)) {
-    if (['startLine','endLine','offset','limit','sectionOffset'].includes(key)) {
+    if(key==='paths') {
+      if(!Array.isArray(value)||!value.length||value.length>4||value.some(path=>typeof path!=='string'||!path||path.length>1024)||new Set(value).size!==value.length)throw Error('批量读取需要 1–4 个不同的相对文件路径。');
+    } else if (['startLine','endLine','offset','limit','sectionOffset','depth'].includes(key)) {
       if (!Number.isSafeInteger(value) || value < (['offset','sectionOffset'].includes(key) ? 0 : 1)) throw Error('无效行号或偏移量。');
+      if(tool==='local_overview'&&((key==='depth'&&value>8)||(key==='limit'&&value>200)))throw Error('概览深度最多 8 层，每页最多 200 项。');
     } else if (key === 'edits') {
       if (!Array.isArray(value) || !value.length || value.length > 64) throw Error('每个文件请提交 1 到 64 个替换片段。');
       for (const edit of value) {
@@ -55,8 +60,15 @@ export class Task {
   denied = new Set();
   revision = 0;
   bytes = 0;
+  #signatures=new WeakMap();
+  #reused=new WeakMap();
+  #cache=new Map();
+  #ids=new Map();
+  #repeats=0;
+  #corrections=0;
 
   constructor(question, handle) {
+    this.question=question;
     const single = handle.kind === 'file';
     const format=single && officeFormat(handle.name);
     const instructions = [
@@ -68,6 +80,10 @@ export class Task {
       single ? '只允许操作上面这一个文件，路径就是文件名。' :
         '根目录用 "."，其他路径相对根目录，用 / 分隔。local_list(path,offset?) 分页列目录。local_create_directory(path) 单层新建目录，local_create_file(path,text) 新建文件，父目录必须存在。',
       'local_read(path,startLine?,endLine?) 按行读取，从 1 起。local_search(path,query) 字面搜索。',
+      ...(!single?[
+        'local_overview(path,depth?,limit?,cursor?,query?) 在本地广度优先生成目录概览或按文件名字面查询。默认深度3，每页120项；深度最多8、每页最多200。nextCursor 非空时用同一路径和cursor继续；truncated不为false时不能宣称完整遍历。先用概览和suggestedReads，不逐目录穷举；只深入与需求有关的子目录。',
+        'local_read_many(paths) 一次读取1–4个明确路径，返回files；每个文件带version、分页或deferred信息。先读取README和入口配置，内容搜索用local_search递归查询，不为搜索逐层列目录。已有资料足够时直接回答，不重复读取。'
+      ]:[]),
       'local_edit(path,version,edits) 先读取再修改，args.version 使用读取返回的版本。edits 为 [{"old":"唯一精确原文","new":"新文本"}]，基于同一原文，使用 LF，不重叠。每次只改一个文件。用户拒绝后不得再次提交。',
       ...(!single||format?[
         'docx、xlsx、pptx 使用 local_office_read(path,section?,offset?,limit?,sectionOffset?)，每页最多100项。返回章节/工作表/幻灯片 sections、内容 items、每项 id、text、type、位置和文件 version；nextOffset 非空时继续内容分页，nextSectionOffset 非空时用 sectionOffset 继续列出章节。只对没有 readOnlyReason 且未截断的项提出修改。',
@@ -76,7 +92,33 @@ export class Task {
       ]:[]),
       '用户需求：' + question
     ];
+    this.instructions=instructions;
     this.prompt = instructions.join('\n');
+  }
+
+  setContext(results) {
+    this.prompt=[...this.instructions.slice(0,4),
+      '扩展已经在本地执行了下面的读取，结果是真实资料。不要照抄结果或再请求已完成的步骤。资料足够时立即用正常文字回答用户；确实缺少正文时才在最终回复中返回一个本地工具JSON。任何云端bash、echo、终端、文件工具都不是这台电脑，禁止用它们打印或执行协议。',
+      ...results,...this.instructions.slice(5)].join('\n');
+  }
+
+  cached(request) {
+    const item=this.#reused.get(request);
+    return item?{...JSON.parse(JSON.stringify(item.result)),cached:true,sourceRequestId:item.requestId}:undefined;
+  }
+
+  correction() {
+    if(++this.#corrections>2)throw Error('当前模型仍在使用错误的云端工具通道，已停止自动纠正。已有本地结果和草稿已保留。');
+    const text=['这是本地工作区任务。请纠正当前任务的调用通道。',
+      '当前 taskId：'+this.id,
+      '本任务第 '+this.#corrections+' 次通道纠正，最多纠正 2 次。',
+      '你刚才使用了Harness云端工具或重复请求。云端bash/echo不是本地文件通道，也不需要执行命令来输出JSON。请直接使用本对话中已提供的真实本地结果正常回答。',
+      '确实还缺资料时，使用本任务开头列出的本地工具及准确参数，在最终回复中直接输出一个版本1、当前taskId、新requestId的JSON对象，然后结束本轮等待扩展回传。不要调用任何原生云端工具。',
+      '用户需求：'+this.question].join('\n');
+    const size=encoder.encode(text).length;
+    if(this.bytes+size>maxTransfer)throw Error('已达本次任务回传上限，请缩小查询范围后重新提问。');
+    this.bytes+=size;
+    return text;
   }
 
   async parse(raw) {
@@ -108,18 +150,24 @@ export class Task {
     }
     validateArgs(tool, args);
     // A new request may legitimately re-read the same path after an edit or conflict.
-    const readOnly = ['local_list','local_search','local_read','local_office_read'].includes(tool);
+    const readOnly = ['local_list','local_search','local_read','local_office_read','local_overview','local_read_many'].includes(tool);
     const data = encoder.encode(JSON.stringify([tool, canonical(args), readOnly ? this.revision : 0]));
     const signature = new Uint8Array(await crypto.subtle.digest('SHA-256', data)).join(',');
-    if (this.seen.has(requestId) || this.contents.has(signature)) throw Error('重复的工具请求已暂停，请核对会话。');
-    if (this.seen.size >= 20) throw Error('已达本次任务的 20 次调用上限，请开始新任务。');
+    if(this.seen.has(requestId)&&this.#ids.get(requestId)!==signature)throw Error('重复编号对应了不同请求，已停止执行。');
+    if(this.seen.has(requestId)||this.contents.has(signature)) {
+      const cached=readOnly&&this.#cache.get(signature);
+      if(!cached||++this.#repeats>2)throw Error('重复的工具请求已暂停，请使用已有结果或缩小范围重新提问。');
+      this.#reused.set(request,cached);
+    }
+    if (!this.seen.has(requestId)&&this.seen.size >= 20) throw Error('已达本次任务的 20 次调用上限，请开始新任务。');
     this.seen.add(requestId);
     this.contents.add(signature);
+    this.#ids.set(requestId,signature);this.#signatures.set(request,signature);
     return request;
   }
 
   result(request, result, error) {
-    if (result?.written || result?.created || (error && ['local_edit','local_office_edit'].includes(request.tool))) this.revision++;
+    if (result?.written || result?.created || (error && ['local_edit','local_office_edit'].includes(request.tool))) {this.revision++;this.#cache.clear();}
     const body = JSON.stringify({
       version:1, taskId:this.id, requestId:request.requestId, tool:request.tool,
       ok:!error, ...(error ? {error} : {result})
@@ -127,6 +175,11 @@ export class Task {
     const size = encoder.encode(body).length;
     if (this.bytes + size > maxTransfer) throw Error('已达本次任务回传上限，请缩小查询范围后重新提问。');
     this.bytes += size;
+    const signature=this.#signatures.get(request);
+    if(signature&&error)this.#cache.delete(signature);
+    if(signature&&!error&&result!==undefined&&!result.cached&&['local_list','local_search','local_read','local_office_read','local_overview','local_read_many'].includes(request.tool)) {
+      this.#cache.set(signature,{result:JSON.parse(JSON.stringify(result)),requestId:request.requestId});
+    }
     return body;
   }
 }

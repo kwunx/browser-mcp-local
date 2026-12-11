@@ -99,6 +99,45 @@ test('twenty calls are permitted per task, including successful requests with di
   await assert.rejects(next(20), /20/);
 });
 
+test('overview and batch schemas are bounded, and prepared results replace the initial echo request',async()=>{
+  const task=start();
+  for(const args of [{path:'.',depth:9},{path:'.',limit:201},{path:'.',depth:0},{path:'.',cursor:3}])
+    await assert.rejects(send(task,{tool:'local_overview',args}));
+  for(const paths of [[],Array(5).fill('x.md'),['a.md','a.md'],[null]])await assert.rejects(send(task,{tool:'local_read_many',args:{paths}}));
+  const overview=await send(task,{requestId:'ctx-1',tool:'local_overview',args:{path:'.',depth:3}});
+  const result=task.result(overview,{entries:[{path:'README.md',kind:'file'}],suggestedReads:['README.md'],truncated:false});
+  task.setContext([result]);
+  assert.ok(task.prompt.includes(result));assert.match(task.prompt,/已经在本地执行/);
+  assert.ok(task.prompt.endsWith('请分析这个项目'));
+  assert.ok(!task.prompt.split('\n').some(line=>line.startsWith('{"version"')&&JSON.parse(line).args),'bootstrap has completed facts, not a first request to echo');
+});
+
+test('successful repeated reads reuse bounded cached results; writes, changed IDs and failed reads still stop',async()=>{
+  const task=start(),first=await send(task);
+  task.result(first,{path:'a.js',version:'v1',text:'hello'});
+  const same=await send(task,{requestId:'r2'}),cached=task.cached(same);
+  assert.equal(cached.text,'hello');assert.equal(cached.version,'v1');assert.equal(cached.cached,true);
+  cached.text='changed';assert.equal(task.cached(same).text,'hello');
+  await send(task,{requestId:'r3'});
+  await assert.rejects(send(task,{requestId:'r4'}),/重复/);
+  await assert.rejects(send(task,{requestId:'r2',args:{path:'other.js'}}),/重复/);
+  const edit=await send(task,{requestId:'write',tool:'local_edit',args:{path:'a.js',version:'v1',edits:[{old:'hello',new:'new'}]}});
+  task.result(edit,{written:true});
+  const fresh=await send(task,{requestId:'new'});assert.equal(task.cached(fresh),undefined);
+  await assert.rejects(send(task,{requestId:'write2',tool:'local_edit',args:edit.args}),/重复/);
+  task.result(fresh,undefined,'failed');
+  await assert.rejects(send(task,{requestId:'new2'}),/重复/);
+});
+
+test('cloud route correction is task-bound, limited and retains the original question',()=>{
+  const task=start();
+  const messages=[];
+  for(let i=0;i<2;i++){const text=task.correction();messages.push(text);assert.ok(text.includes(task.id));assert.ok(text.endsWith('请分析这个项目'));assert.match(text,/云端bash\/echo/);}
+  assert.notEqual(messages[0],messages[1]);assert.ok(task.bytes>0);
+  assert.throws(()=>task.correction(),/停止自动纠正/);
+  const full=start();full.bytes=128*1024;assert.throws(()=>full.correction(),/回传上限/);
+});
+
 test('result metadata, errors, and escaped UTF-8 all count toward the 128 KiB transfer budget', async () => {
   const task = start();
   const initial = await send(task);

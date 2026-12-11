@@ -322,7 +322,7 @@ function draw(state, actions) {
     case 'pick':
       content.append(heading('访问本地文件', '请选择 AI 在当前对话中可以访问的范围。'),
         pickOptions(actions, state), privacy(site));
-      if(state.pickerInOwner)content.append(el('p','前往授权页选择一次，选好即连接并回到当前对话。读取自动进行，修改前仍逐项审批。','subtle'));
+      if(state.pickerInOwner)content.append(el('p','选择并连接后自动准备目录概览和相关资料，回到当前对话由 AI 回答。修改前仍逐项审批。','subtle'));
       else if(state.connectOnPick)content.append(scopeFacts(state.selectionKind));
       if(state.selectionStage) {
         const stages={picker:'正在等待浏览器返回所选文件或目录…',validating:'已选择，正在检查授权范围…',waiting:'正在等待运行页确认选择…',opening:'正在打开文件授权页…',runner:'请在已打开的授权页选择文件或文件夹。'};

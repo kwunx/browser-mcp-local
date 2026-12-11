@@ -3,6 +3,7 @@ import {
   ioError, officeFormat, readFile, readOfficeBytes, resolveEntry, unchanged, validatePath, writeChecked
 } from './files.js';
 import {readOfficeFile, stageOffice, saveOffice} from './office-files.js';
+import {DirectoryView} from './directory-view.js';
 
 const pageSize = 100;
 const readLimit = 16 * 1024;
@@ -71,7 +72,7 @@ async function readCandidate(handle, reserveBytes, guard) {
     if(officeFormat(handle.name))return await readOfficeFile(handle,reserveBytes,guard);
     return await readFile(handle, reserveBytes);
   } catch (e) {
-    if (e.fatal) throw e;
+    if (e.fatal || e.budget) throw e;
     return null;
   }
 }
@@ -175,13 +176,15 @@ export class Workspace {
   #reads = new Map();
   #officeReads = new Map();
   #running = false;
+  #view;
 
   constructor(handle) {
     validateSelection(handle);
     this.#root = handle;
+    this.#view = new DirectoryView(handle,readCandidate);
   }
 
-  async run(tool, args, {approve, guard}) {
+  async run(tool, args, {approve, guard, cached}) {
     if (this.#running) throw Error('上一项操作尚未完成。');
     this.#running = true;
     try {
@@ -189,7 +192,8 @@ export class Workspace {
       if (await this.#root.queryPermission({mode: 'read'}) !== 'granted') {
         throw fatal('读取权限已失效，请重新连接。');
       }
-      const result = await this.#dispatch(tool, args, approve, guard);
+      const result = cached && await this.#canReuse(tool,args,cached,guard) ? cached : await this.#dispatch(tool, args, approve, guard);
+      if(result?.written||result?.created)this.#view.clear();
       await guard();
       return result;
     } catch (e) {
@@ -199,10 +203,48 @@ export class Workspace {
     }
   }
 
+  async #canReuse(tool,args,cached,guard) {
+    if(tool==='local_read_many') {
+      for(const file of cached.files||[]) {
+        if(file.error||file.deferred||!await this.#canReuse(officeFormat(file.path)?'local_office_read':'local_read',{path:file.path},file,guard))return false;
+      }
+      return cached.files?.length===args.paths.length;
+    }
+    if(!['local_read','local_office_read'].includes(tool))return true;
+    const base=(tool==='local_read'?this.#reads:this.#officeReads).get(args.path);
+    if(!base||base.version!==cached.version)return false;
+    await guard();
+    try {
+      const handle=await resolveEntry(this.#root,args.path,'file');
+      if(!await handle.isSameEntry(base.handle))return false;
+      if(tool==='local_read')unchanged(await readFile(handle),base.snapshot);
+      else unchanged(await readOfficeBytes(handle),base.snapshot.raw);
+      await guard();return true;
+    } catch(error) {if(error.fatal)throw error;return false;}
+  }
+
   async #dispatch(tool, args, approve, guard) {
     const root = this.#root;
     const {path} = args;
     switch (tool) {
+      case 'local_overview':
+        return this.#view.read(args,guard);
+      case 'local_read_many': {
+        if(!Array.isArray(args.paths)||!args.paths.length||args.paths.length>4||args.paths.some(path=>typeof path!=='string'||path.length>1024)||new Set(args.paths).size!==args.paths.length)throw Error('每次批量读取 1–4 个不同文件。');
+        const files=[];
+        for(const [index,path] of args.paths.entries()) {
+          await guard();
+          try {
+            const result=await this.#dispatch(officeFormat(path)?'local_office_read':'local_read',{path,...(officeFormat(path)?{limit:20}:{})},approve,guard);
+            const candidate={...result,...(result.truncated&&!result.partialLine?{nextStartLine:result.endLine+1}:{})};
+            const deferred=path=>({path,deferred:true,reason:'批量结果已达上限，请单独读取此文件。'});
+            const size=encoder.encode(JSON.stringify({files:[...files,candidate,...args.paths.slice(index+1).map(deferred)]})).length;
+            if(size>24*1024){files.push(deferred(path));continue;}
+            files.push(candidate);
+          } catch(error) {if(error.fatal)throw error;files.push({path,error:ioError(error).message});}
+        }
+        return {files};
+      }
       case 'local_list':
         return list(root, path, args.offset ?? 0, guard);
       case 'local_search':

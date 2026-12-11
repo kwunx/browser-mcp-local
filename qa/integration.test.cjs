@@ -121,6 +121,68 @@ function requests(prompt) {
   return (tool, args) => ({version:1, taskId, requestId:'r' + ++id, tool, args});
 }
 
+test('准备阶段绑定原草稿，用户改稿后不发送预读资料且保留连接',async t=>{
+  const {page,input,open,grant,sent,button}=await setup(t);
+  const owner=await open('分析本地项目');
+  await owner.evaluate(()=>{
+    window.__installSlow=()=>{
+      const values=folder.values.bind(folder);
+      folder.values=async function*(){window.preparing=true;await new Promise(resolve=>window.releasePrepare=resolve);yield* values();};
+    };
+  });
+  // Install the barrier after choosing but before confirming the grant.
+  const choose=owner.waitForFunction(()=>typeof folder!=='undefined').then(()=>owner.evaluate(()=>__installSlow()));
+  const granted=grant(owner,'directory');await choose;
+  await owner.waitForFunction(()=>window.preparing===true);
+  await input.fill('这是我的新草稿，请保留');
+  await owner.evaluate(()=>releasePrepare());await granted;
+  await owner.getByText('本地准备已停止，尚未发送资料。请核对原输入框后重新提问。',{exact:true}).waitFor();
+  assert.equal((await sent()).length,0);assert.equal(await input.inputValue(),'这是我的新草稿，请保留');
+  assert.equal(await button(owner,'disconnect').count(),1);
+});
+
+test('Harness bash/echo 误用停止后自动纠正，再由本地读取完成正常回答',async t=>{
+  const html=fs.readFileSync(path.join(__dirname,'harness-fixture.html'),'utf8');
+  const {page,open,grant,waitSent,reply,button,read}=await setup(t,html);
+  const owner=await open('分析当前本地项目',true);await grant(owner,'directory');
+  const prompt=await waitSent(1),req=requests(prompt);
+  assert.match(prompt,/已经在本地执行/);
+  assert.ok(prompt.includes('"tool":"local_overview","ok":true'));
+  await page.evaluate(()=>{
+    const seat=document.createElement('div');seat.dataset.chatFlowKind='tool-call';
+    const card=document.createElement('div');card.dataset.tool='bash';card.dataset.variant='bash';card.dataset.state='running';
+    card.textContent='echo JSON：检测到相同工具调用连续重复，已在执行前停止本轮，避免继续消耗上下文';seat.append(card);
+    document.querySelector('[data-chat-flow]').append(seat);
+    window.stopClicks=0;const stop=document.createElement('button');stop.setAttribute('aria-label','停止');
+    stop.onclick=()=>{stopClicks++;card.dataset.state='stopped';stop.remove();};document.querySelector('[data-composer-card]').append(stop);
+  });
+  const correction=await waitSent(2);assert.match(correction,/纠正当前任务/);assert.ok(correction.includes(req('local_list',{path:'.'}).taskId));
+  assert.equal(await page.evaluate(()=>stopClicks),1);
+  await reply(req('local_read',{path:'welcome.js'}));assert.equal(JSON.parse(await waitSent(3)).result.text,'hello world\n');
+  await reply('已经通过本地资料完成项目分析。');await button(owner,'show-manual').waitFor();
+  await page.waitForTimeout(650);assert.equal(await owner.locator('#request').count(),0);
+  assert.equal(await read(owner),'hello world\n');
+});
+
+test('Harness 顽固误用最多纠正两次，不解析工具输出、不自动写文件',async t=>{
+  const html=fs.readFileSync(path.join(__dirname,'harness-fixture.html'),'utf8');
+  const {page,open,grant,waitSent,button,sent,read}=await setup(t,html);
+  const owner=await open('检查本地文件，禁止修改',true);await grant(owner,'directory');await waitSent(1);
+  for(let i=0;i<3;i++) {
+    await page.evaluate(()=>{
+      const seat=document.createElement('div');seat.dataset.chatFlowKind='tool-call';
+      const card=document.createElement('div');card.dataset.tool='write';card.dataset.variant='write';card.dataset.state='error';
+      card.textContent='{"tool":"local_edit","args":{"path":"welcome.js","edits":[{"old":"hello","new":"BAD"}]}}';
+      seat.append(card);document.querySelector('[data-chat-flow]').append(seat);
+    });
+    if(i<2)try {await waitSent(i+2);} catch(error) {
+      throw Error('correction '+(i+1)+'; owner: '+await owner.locator('body').innerText(),{cause:error});
+    }
+  }
+  await owner.locator('#request').waitFor();assert.match(await owner.locator('[role=alert]').innerText(),/停止自动纠正/);
+  assert.equal((await sent()).length,3);assert.equal(await button(owner,'approve').count(),0);assert.equal(await read(owner),'hello world\n');
+});
+
 async function waitDisconnected(page,popup) {
   const controls=await drawerControls(page.context(),page);
   try {

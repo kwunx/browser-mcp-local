@@ -17,6 +17,9 @@ test('ChatGPT 实机所见的用户消息 Markdown 序列化', async t => {
       window.changeMessage = false;
       window.renderCode = false;
       window.extraText = '';
+      window.clipMessage = false;
+      window.changeTail = false;
+      window.expandClicks = 0;
       window.active = true;
       // Public DOM shape and Markdown escaping observed in the real failed
       // user bubble. No private application state or source is reproduced.
@@ -28,17 +31,20 @@ test('ChatGPT 实机所见的用户消息 Markdown 序列化', async t => {
         if (!framed) text = text.replace('[说明](TROUBLESHOOTING.md)', '[说明]\\(TROUBLESHOOTING.md)')
           .replace('[网址](https://example.invalid/docs)', '[网址]\\([https://example.invalid/docs](https://example.invalid/docs))');
         if (changeMessage) text = text.replace('first value','changed value');
+        if (changeTail) text = text.replace('LAST ORIGINAL','WRONG TAIL');
         if (renderCode && framed) {
           const pre = document.createElement('pre');pre.dataset.markdownCopy = 'code-block';
           const code = document.createElement('code');code.dataset.language = 'text';code.dataset.markdownCopyContent = 'true';
           code.textContent = text.match(/^(`{3,})text\n([\s\S]*)\n\1$/)[2];
           pre.append(code);bubble.append(pre,document.createTextNode(extraText));user.append(bubble);document.querySelector('main').append(user);return;
         }
-        for (const [index,line] of text.split('\n').entries()) {
+        for (const [index,line] of (clipMessage?text.slice(0,1000):text).split('\n').entries()) {
           if (index) paragraph.append(document.createElement('br'));
           const span = document.createElement('span');span.textContent = line;paragraph.append(span);
         }
         const toggle = document.createElement('button');toggle.dataset.markdownCopy = 'exclude';toggle.textContent = '显示更多';
+        toggle.dataset.threadFindSkip='true';toggle.setAttribute('aria-expanded','false');toggle.type='button';
+        toggle.onclick=()=>{expandClicks++;toggle.setAttribute('aria-expanded','true');toggle.textContent='收起';setTimeout(()=>{paragraph.textContent=text;},100);};
         bubble.append(paragraph,toggle);user.append(bubble);document.querySelector('main').append(user);
       };
       document.querySelector('[data-send]').onclick = () => {
@@ -79,6 +85,18 @@ test('ChatGPT 实机所见的用户消息 Markdown 序列化', async t => {
     await page.evaluate(text=>HarnessAdapter.send(text,'',()=>active),text);
     assert.deepEqual(JSON.parse(await page.locator('pre > code').textContent()),JSON.parse(text));
     assert.equal(await page.evaluate(()=>HarnessAdapter.diagnosticTrace().at(-1).category),'ack-confirmed');
+  });
+  await t.test('消息 DOM 截断时展开当前新消息，核对完整正文后只确认一次',async()=>{
+    await setup();await page.evaluate(()=>{clipMessage=true;});
+    await page.evaluate(text=>HarnessAdapter.send(text,'',()=>active),result('first value '+ '文件资料'.repeat(2000)+' LAST ORIGINAL'));
+    assert.equal(await page.evaluate(()=>expandClicks),1);assert.equal(await page.evaluate(()=>sent.length),1);
+    assert.equal(await page.evaluate(()=>HarnessAdapter.diagnosticTrace().at(-1).category),'ack-confirmed');
+  });
+  await t.test('预览前缀一致但展开尾部不同，仍拒绝确认且不重复发送',async()=>{
+    await setup();await page.evaluate(()=>{clipMessage=true;changeTail=true;document.querySelector('[data-send]').addEventListener('click',()=>setTimeout(()=>{active=false;},450));});
+    await assert.rejects(page.evaluate(text=>HarnessAdapter.send(text,'',()=>active),result('first value '+ '文件资料'.repeat(2000)+' LAST ORIGINAL')),/连接已变化/);
+    assert.equal(await page.evaluate(()=>expandClicks),1);assert.equal(await page.evaluate(()=>sent.length),1);
+    assert.notEqual(await page.evaluate(()=>HarnessAdapter.diagnosticTrace().at(-1).category),'ack-confirmed');
   });
   await t.test('代码块外出现额外正文不能作为相同消息确认',async () => {
     await setup();await page.evaluate(()=>{renderCode=true;extraText='另一段消息';document.querySelector('[data-send]').addEventListener('click',()=>setTimeout(()=>{active=false;},300));});

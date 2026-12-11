@@ -82,6 +82,104 @@ function connect(root) {
     workspace.run('local_' + tool, args, {guard, approve});
 }
 
+test('cached reads verify identity and content even when size and modification time match',async()=>{
+  const root=new Folder(),file=root.add('hello.txt','hello'),workspace=new Workspace(root);
+  const options={guard:async()=>{},approve:()=>assert.fail('unexpected approval')};
+  const first=await workspace.run('local_read',{path:'hello.txt'},options);
+  const reused=await workspace.run('local_read',{path:'hello.txt'},{...options,cached:{...first,cached:true}});
+  assert.equal(reused.cached,true);assert.equal(reused.version,first.version);
+  file.bytes=Buffer.from('world');
+  const changed=await workspace.run('local_read',{path:'hello.txt'},{...options,cached:{...first,cached:true}});
+  assert.equal(changed.text,'world');assert.notEqual(changed.version,first.version);assert.equal(changed.cached,undefined);
+  const batch=await workspace.run('local_read_many',{paths:['hello.txt']},options);
+  root.add('hello.txt','other');
+  const replaced=await workspace.run('local_read_many',{paths:['hello.txt']},{...options,cached:{...batch,cached:true}});
+  assert.equal(replaced.files[0].text,'other');assert.equal(replaced.cached,undefined);
+  root.permission='denied';
+  await assert.rejects(workspace.run('local_read',{path:'hello.txt'},{...options,cached:first}),{fatal:true});
+});
+
+test('overview priority probes use the returned file name on case-insensitive filesystems',async()=>{
+  const root=new Folder(),file=root.add('README.MD','guide'),lookup=root.getFileHandle.bind(root);
+  root.getFileHandle=(name,options)=>name==='README.md'?file:lookup(name,options);
+  const overview=await connect(root)('overview',{path:'.'});
+  assert.deepEqual(overview.entries,[{path:'README.MD',kind:'file'}]);
+  assert.deepEqual(overview.suggestedReads,['README.MD']);
+});
+
+test('bounded overview walks breadth-first locally, filters content and marks depth limits',async()=>{
+  const root=new Folder();
+  root.add('README.md','project guide');
+  root.add('app.yml','password: demo');
+  root.add('.git').add('history.js','hidden');
+  root.add('node_modules').add('lib.js','dependency');
+  const nested=root.add('src');nested.add('app.js','hello');nested.add('inner').add('deep.js','deep');
+  const run=connect(root);
+  const overview=await run('overview',{path:'.',depth:2});
+  assert.deepEqual(overview.entries.map(x=>x.path),['README.md','src','src/app.js','src/inner']);
+  assert.deepEqual(overview.suggestedReads,['README.md']);
+  assert.equal(overview.limits.depth,true);assert.equal(overview.truncated,true);
+  assert.ok(!JSON.stringify(overview).includes('password'));
+  const deeper=await run('overview',{path:'src',depth:2});
+  assert.equal(deeper.truncated,false);assert.ok(deeper.entries.some(x=>x.path==='src/inner/deep.js'));
+});
+
+test('overview cursors continue one bounded scan without duplicates and reject another scope',async()=>{
+  const root=new Folder();for(let i=0;i<11;i++)root.add('file-'+i+'.md','text');
+  root.add('other');const run=connect(root),all=[];let cursor,first;
+  do {
+    const page=await run('overview',{path:'.',limit:2,...(cursor?{cursor}:{})});
+    all.push(...page.entries.map(x=>x.path));cursor=page.nextCursor;first??=cursor;
+    assert.ok(Buffer.byteLength(JSON.stringify(page.entries))<=12*1024);
+  }while(cursor);
+  assert.equal(all.length,12);assert.equal(new Set(all).size,12);
+  await assert.rejects(run('overview',{path:'.',cursor:first}),/游标/);
+  const page=await run('overview',{path:'.',limit:1});
+  await assert.rejects(run('overview',{path:'other',cursor:page.nextCursor}),/范围/);
+});
+
+test('filename query does not require model turns per subdirectory and raw scans are bounded',async()=>{
+  const root=new Folder();for(let i=0;i<2001;i++)root.add('ignored-'+i+'.exe','skip');
+  root.add('docs').add('target.md','target content');
+  const run=connect(root);
+  const first=await run('overview',{path:'.',query:'target'});
+  assert.equal(first.scanned,2000);assert.equal(first.entries.length,0);assert.equal(first.limits.scan,true);assert.ok(first.nextCursor);
+  const second=await run('overview',{path:'.',cursor:first.nextCursor});
+  assert.deepEqual(second.entries.map(x=>x.path),['docs/target.md']);assert.equal(second.truncated,false);
+});
+
+test('root README is returned before pages of directories, without creating probe files',async()=>{
+  const root=new Folder();for(let i=0;i<500;i++)root.add('dir-'+i);
+  root.add('README.md','project guide');const count=root.entries.size;
+  const first=await connect(root)('overview',{path:'.',limit:3});
+  assert.equal(first.entries[0].path,'README.md');assert.ok(first.nextCursor);
+  assert.equal(root.entries.size,count,'entry probes never create files');
+});
+
+test('overview page byte budget resumes inspected files and enforces cancellation and boundaries',async()=>{
+  const root=new Folder();for(let i=0;i<10;i++)root.add('file-'+i+'.txt','x'.repeat(900000));
+  const run=connect(root),first=await run('overview',{path:'.'});
+  assert.ok(first.checkedBytes<=8*1024*1024);assert.equal(first.limits.bytes,true);assert.ok(first.nextCursor);
+  const second=await run('overview',{path:'.',cursor:first.nextCursor});
+  assert.equal(new Set([...first.entries,...second.entries].map(x=>x.path)).size,10);
+  await assert.rejects(run('overview',{path:'.'},undefined,async()=>{throw Object.assign(Error('cancelled'),{fatal:true});}),{fatal:true});
+  const foreign=new Folder('outside').add('outside.md','text'),other=new Folder();other.entries.set(foreign.name,foreign);
+  await assert.rejects(connect(other)('overview',{path:'.'}),{fatal:true});
+});
+
+test('batch reads return exact versions and bounded pages, no writes or grant expansion',async()=>{
+  const root=new Folder();root.add('README.md','project');root.add('app.js','line\n'.repeat(5000));root.add('extra.js','x'.repeat(30000));
+  const run=connect(root),result=await run('read_many',{paths:['README.md','app.js','extra.js','missing.js']});
+  assert.equal(result.files[0].text,'project');assert.ok(result.files[0].version);
+  assert.equal(result.files[1].truncated,true);assert.equal(result.files[1].nextStartLine,result.files[1].endLine+1);
+  assert.equal(result.files[2].deferred,true);assert.ok(result.files[3].error);
+  assert.ok(Buffer.byteLength(JSON.stringify(result))<=24*1024);
+  await assert.rejects(run('read_many',{paths:['README.md','README.md']}));
+  const single=connect(root.entries.get('README.md'));
+  const denied=await single('read_many',{paths:['README.md','app.js']});
+  assert.equal(denied.files[0].text,'project');assert.ok(denied.files[1].error);
+});
+
 test('path, type, hidden, credential and dependency rules apply to every directory level', () => {
   for (const bad of [
     'a/../b.txt', '..', 'a/./b.txt', '/a.txt', 'dir//a.txt', 'C:\\file.txt', 'a:b.txt',
