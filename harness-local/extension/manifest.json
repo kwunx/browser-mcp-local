@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "本地工作区 · AI 文件助手",
-  "version": "1.4.3",
+  "version": "1.5.0",
   "description": "在 Harness 或 ChatGPT 网页授权本地代码、文本及 Word/Excel/PPT，自动读取搜索，逐文件审批修改。",
   "background": {
     "service_worker": "worker.js"
