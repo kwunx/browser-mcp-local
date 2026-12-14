@@ -652,6 +652,51 @@ test(`Harness 上游结构自动闭环（${withTabs ? '多视图标签栏' : '�
   assert.ok(context.pages().filter(p => p.url().startsWith('chrome-extension://')).length<=1,'no duplicate owner remains');
 });
 }
+for (const depth of [1,5]) {
+test('Harness 正文层级变化后首轮办公修改进入审批并连续回传 · '+depth,async t=>{
+  const html=fs.readFileSync(path.join(__dirname,'harness-fixture.html'),'utf8');
+  const {page,input,open,grant,waitSent,reply,button,sent}=await setup(t,html);
+  const owner=await open('修改本地文档',true);
+  const name='word-demo.docx';
+  await grant(owner,'file',name,fs.readFileSync(path.join(__dirname,'../harness-local/sample/office',name)).toString('base64'));
+  const prompt=await waitSent(1),req=requests(prompt);
+  const prepared=JSON.parse(prompt.split('\n').find(line=>line.startsWith('{"version"')));
+  const unit=prepared.result.items.find(item=>item.text==='欢迎使用本地工作区');
+  assert.ok(unit);
+  await page.evaluate(depth=>{
+    const original=window.add;
+    window.add=(role,text,streaming=false)=>{
+      const node=original(role,text,streaming);
+      if(role==='assistant'){
+        const markdown=node.querySelector('[data-response]');
+        for(let i=0;i<depth;i++){
+          const wrapper=document.createElement('section');
+          markdown.replaceWith(wrapper);wrapper.append(markdown);
+        }
+      }
+      return node;
+    };
+  },depth);
+  await reply(req('local_office_edit',{path:name,version:prepared.result.version,
+    edits:[{id:unit.id,old:unit.text,new:'内网正文适配成功',type:'text'}]}),true);
+  await page.waitForTimeout(650);
+  assert.equal(await button(owner,'approve').count(),0);
+  assert.equal((await sent()).length,1);
+  await page.evaluate(()=>finishReply());
+  await button(owner,'approve').waitFor();
+  assert.match(await owner.locator('body').innerText(),/内网正文适配成功/);
+  assert.equal((await sent()).length,1);
+  await button(owner,'approve').click();
+  assert.equal(JSON.parse(await waitSent(2)).result.written,true);
+  await reply(req('local_office_read',{path:name}));
+  assert.ok(JSON.parse(await waitSent(3)).result.items.some(item=>item.text==='内网正文适配成功'));
+  await reply('修改已完成。');
+  await owner.waitForFunction(()=>!document.querySelector('[role=alert]')&&!document.querySelector('#request'));
+  await input.fill('继续检查文档');await input.press('Enter');
+  assert.ok((await waitSent(4)).endsWith('继续检查文档'));
+  assert.equal(new Set(await sent()).size,4);
+});
+}
 for (const layout of ['chatgpt-fixture.html','chatgpt-current-fixture.html']) {
 test(`ChatGPT 官方域名新对话自动授权、工具循环、审批及切换会话（${layout}）`, async t => {
   const html=fs.readFileSync(path.join(__dirname,layout),'utf8');

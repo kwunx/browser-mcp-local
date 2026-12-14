@@ -393,8 +393,16 @@
     }
     if (node.matches(nativeUser)) return node.querySelector('[data-message-bubble]');
     if (node.matches(nativeAssistant)) {
-      // Match settled response Markdown only. Reasoning is wrapped one level deeper.
-      const responses = node.querySelectorAll(':scope > div > div > [data-text-interaction-source]');
+      // Intranet Harness keeps the response markers but adds layout wrappers.
+      // Use the explicit response seat as the boundary instead of a fixed depth.
+      // Older unmarked seats retain the original narrow compatibility rule.
+      const group = node.getAttribute('data-chat-group-part');
+      if (group && group !== 'response') return null;
+      const selector = group === 'response' ? '[data-text-interaction-source]' :
+        ':scope > div > div > [data-text-interaction-source]';
+      const responses = [...node.querySelectorAll(selector)].filter(content =>
+        content.closest('[data-chat-flow-kind]') === node &&
+        !content.closest('[data-chat-group-part="reasoning"],[data-chat-flow-kind="tool-call"],[data-tool][data-state]'));
       return responses.length === 1 ? responses[0] : null;
     }
     if (node.getAttribute('data-message-author-role') === 'assistant') {
