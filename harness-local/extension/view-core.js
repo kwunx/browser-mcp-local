@@ -264,7 +264,8 @@ function manualControls(state, actions, footer, site) {
   const controls = el('div', undefined, 'field');
   if (transfer) {
     const row = el('div', undefined, 'row');
-    const label = el('label', transferKind==='result'?'本地工具结果':'待发送到 '+site+' 的问题');
+    const label = el('label', transferKind==='result'?'本地工具结果':
+      delivery==='sent'?'已发送到 '+site+' 的问题':'待发送到 '+site+' 的问题');
     label.htmlFor = 'transfer';
     const result = el('textarea');
     result.id = 'transfer';
@@ -298,6 +299,12 @@ function manualControls(state, actions, footer, site) {
   label.htmlFor = input.id;
   const run = button('manual', needsQuestion ? '生成问题' : '处理并回传', () => actions.manual(input.value.trim()), 'primary');
   const localOnly=!needsQuestion&&actions.manualOnly?button('manual-only','仅在本地处理',()=>actions.manualOnly(input.value.trim()),'link'):null;
+  if (state.canWait && actions.waitReply) {
+    const wait = button('wait-reply','继续等待本轮回复',actions.waitReply,'primary');
+    wait.disabled = !!input.value.trim();
+    input.addEventListener('input', () => { wait.disabled = !!input.value.trim(); });
+    controls.prepend(wait);
+  }
   run.disabled = !input.value.trim();
   if(localOnly)localOnly.disabled=!input.value.trim();
   input.addEventListener('input', () => { run.disabled = !input.value.trim();if(localOnly)localOnly.disabled=run.disabled; });
@@ -357,7 +364,8 @@ function draw(state, actions) {
     }
     case 'manual':
       content.append(heading('手动接管', '回到对话或切换窗口会保留当前任务和粘贴内容。'));
-      if (!state.needsQuestion) content.append(el('p', '将 '+site+' 返回的完整工具 JSON 粘贴到下方，点击“处理并回传”。扩展执行后会尝试发送结果，并继续自动处理；修改仍需审批。若发送失败，结果会保留在这里。'));
+      if (state.canWait) content.append(el('p','原消息已确认送达。如果网页仍在生成或回复刚刚出现，可以继续接收本轮回复。不会重发消息或重复执行已完成的操作。'));
+      else if (!state.needsQuestion) content.append(el('p', '将 '+site+' 返回的完整工具 JSON 粘贴到下方，点击“处理并回传”。扩展执行后会尝试发送结果，并继续自动处理；修改仍需审批。若发送失败，结果会保留在这里。'));
       content.append(manualControls(state, actions, footer, site));
       break;
     case 'error':

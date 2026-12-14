@@ -99,6 +99,44 @@ test('twenty calls are permitted per task, including successful requests with di
   await assert.rejects(next(20), /20/);
 });
 
+test('第 20 次调用仍返回结果并要求收尾，重复编号的缓存读取也计数',async()=>{
+  const task=start();
+  const first=await send(task);
+  task.result(first,{path:'src/example.js',text:'ok'});
+  const again=await send(task);
+  task.result(again,task.cached(again));
+  for(let i=3;i<=20;i++) {
+    const read=await send(task,{requestId:'n'+i,args:{path:i+'.txt'}});
+    const response=JSON.parse(task.result(read,{text:'file '+i}));
+    assert.equal(response.result.text,'file '+i);
+    if(i===17)assert.match(response.hint,/3 次/);
+    if(i<20)assert.equal(response.finish,undefined);
+    else assert.match(response.finish,/20 次/);
+  }
+  await assert.rejects(send(task,{requestId:'more',tool:'local_create_directory',args:{path:'new'}}),/20 次/);
+  assert.equal(await task.parse('已根据现有内容作答。'),null);
+});
+
+test('超大读取不发送半份正文，最后一项已批准写入始终保留回执',async()=>{
+  const max=128*1024,task=start();
+  task.bytes=max-5000;
+  const read=await send(task);
+  const last=task.result(read,{text:'大'.repeat(3000)});
+  const response=JSON.parse(last);
+  assert.equal(response.ok,false);assert.equal(response.result,undefined);
+  assert.match(response.finish,/128 KiB/);assert.match(response.error,/未回传/);
+  assert.equal(task.bytes,max-5000+Buffer.byteLength(last));assert.ok(task.bytes<=max);
+  await assert.rejects(send(task,{requestId:'other',args:{path:'other.txt'}}),/上限/);
+  assert.equal(await task.parse('内容未完整读取。'),null);
+  const write=start(),path=('字'.repeat(254)+'/').repeat(4)+'a.js';
+  write.bytes=max-4096;
+  const req=await send(write,{requestId:'z'.repeat(64),tool:'local_create_file',args:{path,text:'new'}});
+  const saved=JSON.parse(write.result(req,{path,created:true,kind:'file'}));
+  assert.equal(saved.result.created,true);assert.match(saved.finish,/上限/);assert.ok(write.bytes<=max);
+  const short=start();short.bytes=max-4095;
+  await assert.rejects(send(short,{tool:'local_create_file',args:{path,text:'new'}}),/回传上限/);
+});
+
 test('overview and batch schemas are bounded, and prepared results replace the initial echo request',async()=>{
   const task=start();
   for(const args of [{path:'.',depth:9},{path:'.',limit:201},{path:'.',depth:0},{path:'.',cursor:3}])

@@ -197,3 +197,105 @@ test('同一回复容器的多个分段折叠后可以完整展开',async t=>{
   assert.equal(await page.locator('details').count(),1);
   assert.notEqual(await page.locator('article').evaluate(node=>node.style.display),'none');
 });
+
+test('连续对话遇到慢页面和后台计时延迟',async t=>{
+  const {context,close}=await launch(path.join(__dirname,'runtime-sample'));t.after(close);
+  const page=await context.newPage();
+  async function setup(){
+    await page.goto('about:blank');
+    await page.setContent('<main data-conversation-id="one"></main><form><textarea data-composer-input></textarea><button data-send>发送</button></form>');
+    await page.addScriptTag({path:path.resolve(__dirname,'../harness-local/extension/adapter.js')});
+    await page.evaluate(()=>{
+      const clock=Date.now;
+      window.offset=0;Date.now=()=>clock()+offset;
+      window.replies=[];window.failures=[];window.clicks=0;
+      document.querySelector('form').onsubmit=event=>{
+        event.preventDefault();clicks++;
+        const node=document.createElement('div');
+        node.dataset.messageAuthorRole='user';node.dataset.messageId='accepted-1';
+        node.textContent=HarnessAdapter.read();HarnessAdapter.composer().value='';
+        document.querySelector('main').append(node);
+      };
+      window.watch=async()=>{
+        window.anchor=await HarnessAdapter.send('当前问题','',()=>true);
+        HarnessAdapter.fold(anchor,'提问');
+        HarnessAdapter.watchReply(text=>replies.push(text),error=>failures.push(error.message),anchor);
+      };
+      window.answer=(text,streaming=false)=>{
+        const node=document.createElement('div');
+        node.dataset.messageAuthorRole='assistant';node.dataset.streaming=String(streaming);
+        node.textContent=text;document.querySelector('main').append(node);return node;
+      };
+    });
+  }
+  const outcome=async()=>{
+    await page.waitForFunction(()=>replies.length||failures.length,null,{timeout:5000});
+    return page.evaluate(()=>({replies,failures,clicks}));
+  };
+  await t.test('回答超过十五分钟仍有进展，直到明确结束才交给扩展',async()=>{
+    await setup();
+    await page.evaluate(async()=>{await watch();window.output=answer('第一段',true);});
+    await page.waitForTimeout(230);
+    await page.evaluate(()=>{offset+=16*60000;output.textContent='更新后的正文';});
+    await page.waitForTimeout(650);
+    assert.deepEqual(await page.evaluate(()=>[replies,failures]),[[],[]]);
+    await page.evaluate(()=>{output.dataset.streaming='false';});
+    assert.deepEqual(await outcome(),{replies:['更新后的正文'],failures:[],clicks:1});
+  });
+  await t.test('只有流式标记时允许长时间思考，无进展仍能退出等待',async()=>{
+    await setup();
+    await page.evaluate(async()=>{await watch();answer('尚未完成',true);});
+    await page.waitForTimeout(250);
+    await page.evaluate(()=>{offset+=4*60000;});
+    await page.waitForTimeout(350);
+    assert.deepEqual(await page.evaluate(()=>[replies,failures]),[[],[]]);
+    await page.evaluate(()=>{offset+=12*60000;});
+    const result=await outcome();
+    assert.match(result.failures[0],/没有进展/);assert.deepEqual(result.replies,[]);
+  });
+  await t.test('网页重建同一条已确认问题后仍能接收答复',async()=>{
+    await setup();
+    await page.evaluate(async()=>{
+      await watch();
+      const replacement=anchor.cloneNode(true);replacement.style.display='';
+      anchor.remove();
+      setTimeout(()=>{document.querySelector('main').append(replacement);answer('正常回答');},350);
+    });
+    assert.deepEqual(await outcome(),{replies:['正常回答'],failures:[],clicks:1});
+  });
+  for(const change of ['id','text','duplicate','extra'])await t.test('重建后身份或正文不符、存在歧义时不执行 · '+change,async()=>{
+    await setup();
+    await page.evaluate(async change=>{
+      await watch();const replacement=anchor.cloneNode(true);replacement.style.display='';
+      if(change==='id')replacement.dataset.messageId='other';
+      if(change==='text')replacement.textContent+='已变化';
+      anchor.replaceWith(replacement);
+      if(change==='duplicate'||change==='extra'){
+        const other=replacement.cloneNode(true);if(change==='extra')other.dataset.messageId='other';replacement.after(other);
+      }
+      answer('{"tool":"local_read"}');
+    },change);
+    const result=await outcome();
+    assert.equal(result.failures.length,1);assert.deepEqual(result.replies,[]);assert.equal(result.clicks,1);
+  });
+  await t.test('发送按钮稍迟出现时继续核对原稿且只点击一次',async()=>{
+    await setup();
+    await page.evaluate(async()=>{
+      const button=document.querySelector('button');button.disabled=true;
+      setTimeout(()=>{button.disabled=false;},1850);
+      await watch();answer('正常回答');
+    });
+    assert.deepEqual(await outcome(),{replies:['正常回答'],failures:[],clicks:1});
+  });
+  await t.test('后台计时延迟超过确认期限，先核实新消息再决定是否超时',async()=>{
+    await setup();
+    await page.evaluate(async()=>{
+      document.querySelector('form').addEventListener('submit',()=>{
+        const node=document.querySelector('main').lastElementChild;node.remove();
+        setTimeout(()=>{offset+=35000;document.querySelector('main').append(node);},30);
+      });
+      await watch();answer('正常回答');
+    });
+    assert.deepEqual(await outcome(),{replies:['正常回答'],failures:[],clicks:1});
+  });
+});

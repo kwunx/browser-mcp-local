@@ -1,13 +1,14 @@
 import {
   allowed, allowedDir, checkLocation, checkNewTarget, createChecked, encodeText, fatal,
-  ioError, officeFormat, readFile, readOfficeBytes, resolveEntry, unchanged, validatePath, writeChecked
+  ioError, officeFormat, readFile, readOfficeBytes, resolveEntry, unchanged, validatePath, waitForRead, writeChecked
 } from './files.js';
 import {readOfficeFile, stageOffice, saveOffice} from './office-files.js';
 import {DirectoryView} from './directory-view.js';
 
 const pageSize = 100;
 const readLimit = 16 * 1024;
-const searchLimit = 10 * 1024 * 1024;
+const scanBytes = 10 * 1024 * 1024;
+const scanEntries = 5000;
 const encoder = new TextEncoder();
 
 export function validateSelection(handle) {
@@ -72,15 +73,27 @@ async function readCandidate(handle, reserveBytes, guard) {
     if(officeFormat(handle.name))return await readOfficeFile(handle,reserveBytes,guard);
     return await readFile(handle, reserveBytes);
   } catch (e) {
-    if (e.fatal || e.budget) throw e;
+    if (e.fatal || e.budget || e.readTimeout) throw e;
     return null;
   }
 }
 
-async function* children(root, directory, path, guard) {
+async function* children(root, directory, path, guard, scan, offset = 0) {
   let count = 0;
-  for await (const handle of directory.values()) {
-    await guard({local: ++count % 32 !== 0});
+  const iterator = directory.values()[Symbol.asyncIterator]();
+  while (true) {
+    const {value:handle, done} = await waitForRead(iterator.next());
+    if (done) return;
+    const index = count++;
+    if (index < offset) {
+      await guard({local: count % 32 !== 0});
+      continue;
+    }
+    if (scan.inspected >= scanEntries) {
+      scan.limited = true;
+      return;
+    }
+    await guard({local: ++scan.inspected % 32 !== 0});
     const child = path === '.' ? handle.name : path + '/' + handle.name;
     try {
       validatePath(child, handle.kind);
@@ -88,7 +101,7 @@ async function* children(root, directory, path, guard) {
       continue;
     }
     await checkLocation(root, child, handle);
-    yield {path: child, handle};
+    yield {path: child, handle, index};
   }
 }
 
@@ -97,16 +110,26 @@ async function list(root, path, offset, guard) {
   if (!Number.isSafeInteger(offset) || offset < 0) throw Error('分页偏移量必须是非负整数。');
   const dir = await resolveEntry(root, path, 'directory');
   const entries = [];
-  let cursor = 0;
-  for await (const entry of children(root, dir, path, guard)) {
-    if (cursor++ < offset) continue;
-    if (entries.length === pageSize) return {entries, nextOffset: cursor - 1};
+  const scan = {inspected:0};
+  let bytes = 0;
+  const reserve = size => {
+    if (bytes + size > scanBytes) throw Object.assign(Error('已达到目录检查字节上限。'),{budget:true});
+    bytes += size;
+  };
+  for await (const entry of children(root, dir, path, guard, scan, offset)) {
+    if (entries.length === pageSize) return {entries, nextOffset: entry.index};
     const {handle} = entry;
-    if (handle.kind === 'file' && !await readCandidate(handle,undefined,guard)) continue;
+    if (handle.kind === 'file') {
+      try { if (!await readCandidate(handle,reserve,guard)) continue; }
+      catch (error) {
+        if (error.budget) return {entries, nextOffset:entry.index};
+        throw error;
+      }
+    }
     const format=handle.kind==='file' && officeFormat(handle.name);
     entries.push({path: entry.path, kind: handle.kind,...(format?{format}:{} )});
   }
-  return {entries, nextOffset: null};
+  return {entries, nextOffset: scan.limited ? offset + scan.inspected : null};
 }
 
 async function search(root, path, query, guard) {
@@ -116,12 +139,13 @@ async function search(root, path, query, guard) {
   if (root.kind === 'file' && path === '.') path = root.name;
   const target = await resolveEntry(root, path);
   const matches = [];
+  const scan = {inspected:0};
   let scanned = 0;
   let bytes = 0;
   let truncated = false;
 
   const reserve = size => {
-    if (bytes + size > searchLimit) {
+    if (bytes + size > scanBytes) {
       truncated = true;
       throw Error('已达到搜索字节上限。');
     }
@@ -129,10 +153,11 @@ async function search(root, path, query, guard) {
   };
   async function visit(handle, current) {
     if (handle.kind === 'directory') {
-      for await (const entry of children(root, handle, current, guard)) {
+      for await (const entry of children(root, handle, current, guard, scan)) {
         await visit(entry.handle, entry.path);
         if (truncated) return;
       }
+      if (scan.limited) truncated = true;
       return;
     }
     if (scanned >= 500) {
@@ -168,7 +193,8 @@ async function search(root, path, query, guard) {
     }
   }
   await visit(target, path);
-  return {matches, scanned, bytes, truncated};
+  return {matches, scanned, bytes, truncated,
+    ...(scan.limited ? {note:'本次已检查 5000 个目录项，请指定相关子目录继续搜索。'} : {})};
 }
 
 export class Workspace {
@@ -189,7 +215,7 @@ export class Workspace {
     this.#running = true;
     try {
       await guard();
-      if (await this.#root.queryPermission({mode: 'read'}) !== 'granted') {
+      if (await waitForRead(this.#root.queryPermission({mode: 'read'})) !== 'granted') {
         throw fatal('读取权限已失效，请重新连接。');
       }
       const result = cached && await this.#canReuse(tool,args,cached,guard) ? cached : await this.#dispatch(tool, args, approve, guard);
@@ -216,11 +242,11 @@ export class Workspace {
     await guard();
     try {
       const handle=await resolveEntry(this.#root,args.path,'file');
-      if(!await handle.isSameEntry(base.handle))return false;
+      if(!await waitForRead(handle.isSameEntry(base.handle)))return false;
       if(tool==='local_read')unchanged(await readFile(handle),base.snapshot);
       else unchanged(await readOfficeBytes(handle),base.snapshot.raw);
       await guard();return true;
-    } catch(error) {if(error.fatal)throw error;return false;}
+    } catch(error) {if(error.fatal||error.readTimeout)throw error;return false;}
   }
 
   async #dispatch(tool, args, approve, guard) {
@@ -263,7 +289,7 @@ export class Workspace {
         const verify=async()=>{
           await guard();
           const current=await resolveEntry(root,path,'file');
-          if(!await current.isSameEntry(handle))throw Error('办公文件身份已变化，请重新读取。');
+          if(!await waitForRead(current.isSameEntry(handle)))throw Error('办公文件身份已变化，请重新读取。');
         };
         await verify();
         unchanged(await readOfficeBytes(handle),snapshot.raw);
@@ -292,7 +318,7 @@ export class Workspace {
         const verify = async () => {
           await guard();
           const current = await resolveEntry(root, path, 'file');
-          if (!await current.isSameEntry(handle)) throw Error('文件身份已变化，请重新读取。');
+          if (!await waitForRead(current.isSameEntry(handle))) throw Error('文件身份已变化，请重新读取。');
         };
         await verify();
         unchanged(await readFile(handle), snapshot);

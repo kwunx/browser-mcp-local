@@ -86,7 +86,7 @@
       pending.set(operationId,timer);
       send({type,revision,operationId,...extra});
     }
-    const actions=Object.fromEntries(['confirm','chooseAgain','cancel','disconnect','reject','showManual','resume','manual','manualOnly','sendResult','returnHarness','back'].map(action=>[action,value=>dispatch('action',{action,value})]));
+    const actions=Object.fromEntries(['confirm','chooseAgain','cancel','disconnect','reject','showManual','resume','manual','manualOnly','sendResult','waitReply','returnHarness','back'].map(action=>[action,value=>dispatch('action',{action,value})]));
     actions.pick=kind=>dispatch('open-picker',{kind});
     actions.approve=()=>state?.requiresWriteGrant?dispatch('focus-approval'):dispatch('action',{action:'approve'});
     actions.openOwner=()=>dispatch('open-owner');

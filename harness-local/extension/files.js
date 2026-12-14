@@ -45,6 +45,24 @@ export function fatal(message) {
   return Object.assign(Error(message), { fatal: true });
 }
 
+// Bound an individual, side-effect-free browser read. A delayed result is
+// discarded before it can replace a snapshot or trigger a second action.
+// Never race an approval, permission prompt, creation or write against a clock.
+export async function waitForRead(operation) {
+  let timer;
+  try {
+    return await Promise.race([operation, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Object.assign(Error('浏览器读取超过 60 秒未响应，请检查文件或磁盘。'),
+        {readTimeout:true})), 60000);
+    })]);
+  } catch (error) {
+    if (error.name === 'NotAllowedError' || error.name === 'SecurityError') throw ioError(error);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function ioError(e) {
   switch (e.name) {
     case 'SecurityError':
@@ -76,10 +94,10 @@ export async function readFile(handle, reserveBytes) {
   checkHandle(handle);
   if (officeFormat(handle.name)) throw Error('办公文件请使用 local_office_read 读取结构化内容。');
   try {
-    const file = await handle.getFile();
+    const file = await waitForRead(handle.getFile());
     withinLimit(file.size);
     reserveBytes?.(file.size);
-    const data = new Uint8Array(await file.arrayBuffer());
+    const data = new Uint8Array(await waitForRead(file.arrayBuffer()));
     withinLimit(data.length);
     const bom = data[0] === 239 && data[1] === 187 && data[2] === 191;
     let raw;
@@ -124,7 +142,7 @@ export function encodeText(newText, { bom = false, eol = '\n' } = {}) {
 }
 
 export async function checkLocation(root, path, handle) {
-  const segments = await root.resolve(handle);
+  const segments = await waitForRead(root.resolve(handle));
   if (!segments || segments.join('/') !== path || segments.at(-1) !== handle.name) {
     throw fatal('无法确认文件位于授权范围内，请重新连接。');
   }
@@ -146,13 +164,13 @@ export async function resolveEntry(root, path, kind) {
     const last = i === parts.length - 1;
     if (last && (kind === 'file' || (!kind && allowed(part)))) {
       try {
-        current = await parent.getFileHandle(part, {create: false});
+        current = await waitForRead(parent.getFileHandle(part, {create: false}));
       } catch (e) {
         if (kind || e.name !== 'TypeMismatchError') throw e;
-        current = await parent.getDirectoryHandle(part, {create: false});
+        current = await waitForRead(parent.getDirectoryHandle(part, {create: false}));
       }
     } else {
-      current = await parent.getDirectoryHandle(part, {create: false});
+      current = await waitForRead(parent.getDirectoryHandle(part, {create: false}));
     }
     await checkLocation(root, parts.slice(0, i + 1).join('/'), current);
   }
@@ -217,7 +235,7 @@ export async function checkNewTarget(root, path, kind) {
   }
   const get = kind === 'file' ? 'getFileHandle' : 'getDirectoryHandle';
   try {
-    await parent[get](name, {create: false});
+    await waitForRead(parent[get](name, {create: false}));
   } catch (e) {
     if (e.name === 'NotFoundError') return {parent, get, name};
     if (e.name !== 'TypeMismatchError') throw e;
@@ -233,7 +251,7 @@ export async function createChecked(root, path, text = '', kind = 'file', guard 
   const create = async () => {
     await guard();
     const {parent, get, name} = await checkNewTarget(root, path, kind);
-    if (expectedParent && !await parent.isSameEntry(expectedParent)) {
+    if (expectedParent && !await waitForRead(parent.isSameEntry(expectedParent))) {
       throw Error('审批期间父目录发生变化，已阻止新建。');
     }
     await guard();
@@ -242,7 +260,7 @@ export async function createChecked(root, path, text = '', kind = 'file', guard 
       const verify = async () => {
         await guard();
         const fresh = await resolveEntry(root, path, kind);
-        if (!await fresh.isSameEntry(handle)) throw Error('创建的对象已变化。');
+        if (!await waitForRead(fresh.isSameEntry(handle))) throw Error('创建的对象已变化。');
       };
       await verify();
       if (kind === 'file') {
@@ -267,10 +285,10 @@ export async function readOfficeBytes(handle,reserveBytes) {
   checkHandle(handle);
   if(!officeFormat(handle.name))throw Error('请选择 docx、xlsx 或 pptx 文件。');
   try {
-    const file=await handle.getFile();
+    const file=await waitForRead(handle.getFile());
     if(file.size>10*1024*1024)throw Error('办公文件不得超过 10 MiB。');
     reserveBytes?.(file.size);
-    const data=new Uint8Array(await file.arrayBuffer());
+    const data=new Uint8Array(await waitForRead(file.arrayBuffer()));
     if(data.length>10*1024*1024)throw Error('办公文件不得超过 10 MiB。');
     const snapshot=Object.freeze({data,bytes:data.length,lastModified:file.lastModified,digest:await sha256(data)});
     ownership.set(snapshot,handle);

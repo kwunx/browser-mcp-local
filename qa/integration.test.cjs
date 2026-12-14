@@ -30,11 +30,18 @@ const fixture = `<!doctype html><meta charset="utf-8">
   };
 </script>`;
 
-async function setup(t, html = fixture, pageUrl = url) {
+async function setup(t, html = fixture, pageUrl = url, {simulatedTime=false} = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-fixture-'));
   fs.cpSync(path.resolve(__dirname, '../harness-local/extension'), dir, {recursive:true});
   const manifest = require(path.join(dir, 'manifest.json'));
   manifest.content_scripts[0].matches = [url, url + '*', ...manifest.content_scripts[0].matches.filter(pattern => pattern.startsWith('https://'))];
+  if(simulatedTime) {
+    // Advance only the isolated fixture clock. Leave extension code, real
+    // browser timers and the file owner's clock untouched.
+    fs.writeFileSync(path.join(dir,'fixture-clock.js'),
+      '(() => {const now = Date.now; Date.now = () => now() + Number(document.body?.dataset.clockOffset || 0);})();');
+    manifest.content_scripts[0].js.unshift('fixture-clock.js');
+  }
   // Headless Chrome does not render native browser side panels. Exercise the
   // same owner in its ordinary-tab fallback; worker routing has separate tests.
   manifest.permissions = [];
@@ -263,6 +270,91 @@ test('离线扩展 · 取消、停止 Worker、自动读搜、逐项审批、追
   await page.locator('main').evaluate(el => { el.dataset.conversationId = 'conv2'; });
   await waitDisconnected(page,popup);
   assert.equal((await sent()).length, 12);
+});
+
+test('回复长时间无进展后可继续等待，自动接收迟到的工具请求，不重发或重复写入',async t=>{
+  const {page,input,open,grant,waitSent,reply,button,read,sent}=await setup(t,fixture,url,{simulatedTime:true});
+  const owner=await open('读取本地项目');await grant(owner,'directory');
+  const req=requests(await waitSent(1));
+  await owner.waitForFunction(()=>document.querySelector('[role=alert]')?.textContent.includes('已发送需求'));
+  await page.evaluate(()=>document.body.dataset.clockOffset=4*60000);
+  await button(owner,'wait-reply').waitFor();
+  await owner.locator('#request').fill('手动输入中');
+  assert.equal(await button(owner,'wait-reply').isDisabled(),true);
+  await owner.locator('#request').fill('');
+  await reply(req('local_read',{path:'welcome.js'}));
+  const controls=await drawerControls(page.context(),page);t.after(controls.close);
+  await controls.click('wait-reply');
+  const result=JSON.parse(await waitSent(2));assert.equal(result.result.text,'hello world\n');
+  await reply(req('local_edit',{path:'welcome.js',version:result.result.version,edits:[{old:'hello',new:'new'}]}));
+  await button(owner,'approve').click();
+  assert.equal(JSON.parse(await waitSent(3)).result.written,true);
+  await owner.waitForFunction(()=>document.querySelector('[role=alert]')?.textContent.includes('已发送工具结果'));
+  await page.evaluate(()=>document.body.dataset.clockOffset=8*60000);
+  await button(owner,'wait-reply').click();
+  await reply('已经完成。');
+  await owner.waitForFunction(()=>!document.querySelector('[role=alert]')&&!document.querySelector('#request'));
+  assert.equal(await read(owner),'new world\n');assert.equal((await sent()).length,3);
+  await input.fill('再看一下');await input.press('Enter');assert.ok((await waitSent(4)).endsWith('再看一下'));
+});
+
+test('超时后原问题已被篡改时不再接收后续请求',async t=>{
+  const {page,open,grant,waitSent,reply,button,sent}=await setup(t,fixture,url,{simulatedTime:true});
+  const owner=await open('读取本地项目');await grant(owner,'directory');
+  const req=requests(await waitSent(1));
+  await owner.waitForFunction(()=>document.querySelector('[role=alert]')?.textContent.includes('已发送需求'));
+  await page.evaluate(()=>document.body.dataset.clockOffset=4*60000);
+  await button(owner,'wait-reply').waitFor();
+  await page.locator('[data-message-author-role=user]').evaluate(el=>el.textContent='其他问题');
+  await reply(req('local_read',{path:'welcome.js'}));await button(owner,'wait-reply').click();
+  await owner.waitForFunction(()=>document.querySelector('[role=alert]')?.textContent.includes('无法核实'));
+  assert.equal(await button(owner,'wait-reply').count(),0);
+  assert.equal((await sent()).length,1);
+});
+
+test('收起工作区后连续处理到第 20 次调用，返回最后一份结果并在同一连接继续追问',async t=>{
+  const html=fs.readFileSync(path.join(__dirname,'harness-fixture.html'),'utf8');
+  const {page,input,open,grant,waitSent,reply,sent}=await setup(t,html);
+  const owner=await open('读取本地项目',true);await grant(owner,'directory');
+  const req=requests(await waitSent(1));
+  const controls=await drawerControls(page.context(),page);t.after(controls.close);
+  await controls.click('collapse');await until(controls.ball);
+  await owner.evaluate(()=>write(Array.from({length:19},(_,i)=>'示例行 '+(i+1)).join('\n')));
+  for(let i=1;i<=19;i++) {
+    const request=req('local_read',{path:'welcome.js',startLine:i,endLine:i});
+    await reply(request);
+    const result=JSON.parse(await waitSent(i+1));
+    assert.equal(result.requestId,request.requestId);assert.equal(result.result.text,'示例行 '+i);
+    if(i<19)assert.equal(result.finish,undefined);
+    else assert.match(result.finish,/20 次/);
+  }
+  await owner.waitForFunction(()=>document.querySelector('[role=alert]')?.textContent.includes('已请 AI'));
+  await reply('已汇总 19 行内容。');
+  await owner.waitForFunction(()=>!document.querySelector('[role=alert]')&&!document.querySelector('#request'));
+  await input.fill('继续查看项目');await input.press('Enter');
+  const followup=await waitSent(21);
+  assert.ok(followup.endsWith('继续查看项目'));assert.equal(new Set(await sent()).size,21);
+});
+
+test('同一读取请求连续出现三次时引导模型收尾，不重复投递或卡在等待，可继续追问',async t=>{
+  const {page,input,open,grant,waitSent,reply,sent,read}=await setup(t);
+  const owner=await open('读取本地项目');await grant(owner,'directory');
+  const request=requests(await waitSent(1))('local_read',{path:'welcome.js'});
+  await reply(request);
+  const first=JSON.parse(await waitSent(2));assert.equal(first.result.text,'hello world\n');
+  await reply(request);
+  const cached=JSON.parse(await waitSent(3));assert.equal(cached.result.cached,true);
+  await reply(request);
+  const last=JSON.parse(await waitSent(4));
+  assert.equal(last.requestId,request.requestId);assert.equal(last.taskId,request.taskId);
+  assert.match(last.finish,/重复/);assert.equal(last.result,undefined);
+  await owner.waitForFunction(()=>document.querySelector('[role=alert]')?.textContent.includes('已请 AI'));
+  await reply('已根据现有资料回答。');
+  await owner.waitForFunction(()=>!document.querySelector('[role=alert]')&&!document.querySelector('#request'));
+  await input.fill('继续分析');await input.press('Enter');
+  const followup=await waitSent(5);
+  assert.ok(followup.endsWith('继续分析'));
+  assert.equal(new Set(await sent()).size,5);assert.equal(await read(owner),'hello world\n');
 });
 
 test('单文件授权、草稿保护、手动接管和审批冲突', async t => {

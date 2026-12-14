@@ -21,6 +21,7 @@
     nativeUser, nativeAssistant, chatgptUser, chatgptAssistant].join(',');
   const generating = '[data-stop-generating],button[aria-label="停止生成"],button[aria-label="Stop generating"],[data-testid="stop-button"],[data-composer-card] button[aria-label="停止"],[data-composer-card] button[aria-label="Stop"],form[data-chatgpt-composer] button[aria-label="停止"],form[data-chatgpt-composer] button[aria-label="Stop"]';
   const folded = new WeakMap();
+  const acknowledged = new WeakMap();
   const sessionAnchors = new WeakMap();
   let nextSession = 0;
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -359,10 +360,22 @@
     }
   }
 
-  function timeline() {
-    return [...document.querySelectorAll(messages)].filter(node =>
+  function timeline(start) {
+    let nodes = [...document.querySelectorAll(messages)];
+    // During generation, avoid forcing layout for every historical turn.
+    const index = start ? nodes.indexOf(start) : -1;
+    if (index > 0) nodes = nodes.slice(index);
+    return nodes.filter(node =>
       !node.parentElement?.closest(messages) && (folded.has(node) || visible(node)) &&
       !node.querySelector('[data-submission-echo],[data-pending-steering]'));
+  }
+
+  function messageKey(node) {
+    for (const attr of ['data-accepted-prompt-id','data-chat-node-key','data-message-id']) {
+      const id = node.getAttribute(attr);
+      if (id?.trim()) return attr + ':' + id;
+    }
+    return null;
   }
 
   function author(node) {
@@ -575,17 +588,17 @@
       check(text);
       stage = 'wait-send';
       // ChatGPT replaces its voice button with Send only after the draft renders.
-      const readyBy = Date.now() + 1500;
+      const readyBy = Date.now() + 5000;
       let button;
-      do {
+      while (true) {
         check(text);
         button = sender(input);
         if (button && !button.matches(':disabled,[aria-disabled="true"]')) break;
-        await delay(50);
-      } while (Date.now() < readyBy);
-      if (!button || button.matches(':disabled,[aria-disabled="true"]')) {
-        traceSend(stage, 'failed', 'send-unavailable', input, text);
-        throw Error('发送按钮不可用，请检查输入框并手动接管。');
+        if (Date.now() >= readyBy) {
+          traceSend(stage, 'failed', 'send-unavailable', input, text);
+          throw Error('发送按钮不可用，请检查输入框并手动接管。');
+        }
+        await delay(100);
       }
       const previous = new Set(timeline());
       const expanded=new WeakSet();
@@ -596,8 +609,9 @@
       dispatching = true;
       try { button.click(); } finally { dispatching = false; }
       const chatgpt = ['chatgpt.com','chat.openai.com'].includes(location.hostname);
-      const deadline = Date.now() + (chatgpt ? 30000 : 7000);
-      do {
+      const clickedAt = Date.now();
+      let pending = chatgpt;
+      while (true) {
         if (!valid()) {
           traceSend(stage, 'failed', 'state-changed', input, text);
           throw Error('连接已变化，请核对发送结果。');
@@ -606,14 +620,22 @@
         const candidate = thread.findLast(node => author(node) === 'user');
         if (candidate && !previous.has(candidate)) {
           if(matchesText(candidate, text)) {
+            const key = messageKey(candidate);
+            acknowledged.set(candidate, {key, text});
             traceSend(stage, 'ok', 'ack-confirmed', input, text);
             return candidate;
           }
           if(!expanded.has(candidate)&&expandSubmittedPreview(candidate,text))expanded.add(candidate);
         }
+        // A cleared editor or pending echo may precede Harness acceptance.
+        // Neither is proof of delivery. After a delayed timer always check
+        // the transcript first, and never click again.
+        if (!pending && (read(input) === '' || busy() || document.querySelector('[data-submission-echo],[data-pending-steering]'))) pending = true;
+        if (Date.now() - clickedAt >= (pending ? 30000 : 7000)) {
+          throw Error('无法确认消息是否送达，请核对对话。已停止自动重发。');
+        }
         await delay(80);
-      } while (Date.now() < deadline);
-      throw Error('无法确认消息是否送达，请核对对话。已停止自动重发。');
+      }
     } catch (error) {
       if (sendTrace.at(-1)?.status !== 'failed') {
         traceSend(stage, 'failed', stage === 'ack' ? 'ack-unconfirmed' :
@@ -638,9 +660,13 @@
     }
   }
 
+  const partial = '[data-streaming="true"],[data-is-streaming="true"],[aria-busy="true"],[data-status="streaming"],[data-talvt-turn-state="streaming"]';
+  function streaming(node) {
+    return node.matches(partial) || !!node.querySelector(partial) ||
+      !!node.closest('[data-talvt-turn-state="streaming"]');
+  }
+
   function complete(node) {
-    const partial = '[data-streaming="true"],[data-is-streaming="true"],[aria-busy="true"],[data-status="streaming"]';
-    if (busy() || node.matches(partial) || node.querySelector(partial)) return false;
     if (node.matches(chatgptAssistant)) {
       const turn = node.closest('[data-talvt-turn-state]');
       return node.hasAttribute('data-final-response') && !!body(node) &&
@@ -668,51 +694,80 @@
     return (content.querySelector('br,p,div') ? content.innerText : content.textContent).trim();
   }
 
-  // Fail closed for unidentified roles, partial streams and replaced histories.
-  function watchReply(onReply, onError, userMessage) {
-    const started = Date.now();
-    let candidate, lastText, since, observedReply, observedText, lastProgress = started;
-    const timer = setInterval(check, 150);
+  // A remount is recoverable only with a unique, previously acknowledged
+  // message ID and the complete original payload in the same conversation.
+  function watchReply(onReply, onError, userMessage, resumed = false) {
+    const receipt = acknowledged.get(userMessage);
+    acknowledged.delete(userMessage);
+    let candidate, lastText, since, missingSince, observedText = '', sawCompletion = false, lastProgress = Date.now();
+    const timer = setInterval(poll, 150);
     function stop() { clearInterval(timer); }
     function fail(message) {
       stop();
       onError(Error(message));
     }
+    function poll() {
+      try { check(); }
+      catch { fail('未能核实当前网页的回复，请检查对话后继续。'); }
+    }
     function check() {
       const now = Date.now();
-      const thread = timeline();
-      const anchor = thread.indexOf(userMessage);
-      if (anchor < 0) return fail('原问题已离开当前对话，请重新连接。');
+      const thread = timeline(userMessage);
+      let anchor = thread.indexOf(userMessage);
+      if (anchor < 0 && receipt?.key && !userMessage.isConnected) {
+        const matches = thread.filter(node => author(node) === 'user' && messageKey(node) === receipt.key);
+        if (!matches.length) {
+          missingSince ??= now;
+          candidate = null;
+          if (now - missingSince < 2500) return;
+        }
+        if (matches.length === 1 && matchesText(matches[0],receipt.text)) {
+          userMessage = matches[0];
+          anchor = thread.indexOf(userMessage);
+          candidate = null;
+        }
+      }
+      if (anchor < 0 || (receipt?.key && messageKey(userMessage) !== receipt.key) ||
+          (resumed && (!receipt || !matchesText(userMessage,receipt.text)))) {
+        return fail('原问题已离开当前对话或无法核实，请重新连接。');
+      }
+      resumed = false;
+      missingSince = undefined;
       const next = thread.slice(anchor + 1);
       if (next.some(node => author(node) !== 'assistant')) {
         return fail('对话出现额外消息，已暂停本地操作。');
       }
       if(cloudToolsAfter(userMessage).length) {
-        stop();onError(Object.assign(Error('检测到 Harness 使用云端文件或命令工具，正在纠正本地调用通道。'),{code:'cloud-tool'}));return;
+        stop();onError(Object.assign(Error('检测到 Harness 使用云端文件或命令工具，正在纠正本地调用通道。'),{code:'cloud-tool'}),userMessage);return;
       }
       const reply = next.at(-1);
       const text = next.map(rawText).join('\n\n');
-      if (observedReply !== reply || observedText !== text) {
-        observedReply = reply; observedText = text; lastProgress = now;
+      if (observedText !== text) {
+        observedText = text; lastProgress = now; sawCompletion = false;
       }
-      const settled = reply && text && next.every(complete);
+      const generatingNow = busy() || next.some(streaming);
+      const settled = !generatingNow && reply && text && next.every(complete);
       if (settled) {
-        if (candidate !== reply || lastText !== text) {
-          candidate = reply; lastText = text; since = now;
+        if (!sawCompletion) { sawCompletion = true; lastProgress = now; }
+        const identity = messageKey(reply) || reply;
+        if (candidate !== identity || lastText !== text) {
+          candidate = identity; lastText = text; since = now;
         } else if (now - since >= 450) {
-          stop(); onReply(text, next);
+          stop(); return onReply(text, next);
         }
       } else {
         candidate = null;
-        // A long normal answer or reasoning phase can exceed three minutes.
-        // An observed completed reply wins over a late background timer; text
-        // and explicit completion are still required before any tool executes.
-        if (now - started > 15 * 60000 || (!busy() && now - lastProgress > 180000)) {
-          fail('AI 回复长时间没有进展或未能完成，请检查当前对话后继续。');
-        }
+      }
+      // Measure inactivity, not total turn length. A renderer recycling an
+      // unchanged node is not progress. Give a late final turn time to settle.
+      if (now - lastProgress > (generatingNow ? 15 : 3) * 60000) {
+        stop();
+        if (receipt) acknowledged.set(userMessage,receipt);
+        onError(Object.assign(Error('AI 回复长时间没有进展或未能完成，请检查当前对话后继续。'),
+          {code:'reply-timeout'}),userMessage);
       }
     }
-    check();
+    poll();
     return stop;
   }
 

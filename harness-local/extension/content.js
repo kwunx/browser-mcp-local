@@ -263,6 +263,7 @@
     binding.task = task;
     binding.transfer = null;
     binding.delivering = null;
+    binding.waiting = null;
     binding.submittedPayloads = new Map();
     binding.manualPayloads = new Set();
     binding.firstSend = false;
@@ -325,14 +326,16 @@
     notice = '';
     paint();
   }
-  function manual(reason) {
+  function manual(reason, waiting = null) {
     if (!link) return;
     link.unwatch?.();
+    link.unwatch = null;
+    link.waiting = waiting;
     state = 'manual';
     link.step='需要处理异常，请展开工作区';
     notice = reason;
     post({type:'diagnostic',trace:adapter.diagnosticTrace?.()});
-    post({type:'manual', reason});
+    post({type:'manual', reason, ...(waiting ? {task:waiting.record.task, waitFor:waiting.record.transferId} : {})});
     paint();
   }
   async function sendPlain() {
@@ -364,13 +367,56 @@
       else if(binding===link&&result?.surface==='drawer')showDrawer(binding);
     } catch { if (binding === link) end('扩展连接失败，请刷新页面。', true); }
   }
+  function listen(binding, record, user, resumed = false) {
+    const active = () => valid(binding) && binding.task === record.task && state === 'busy';
+    binding.step='正在等待 AI 回复';paint();
+    // A tool card or error may already be present at the first check.
+    let finished = false;
+    const done = () => { finished = true; binding.unwatch = null; };
+    const unwatch = adapter.watchReply((raw, element) => {
+      done();
+      if (!active()) return;
+      binding.lastReply = Array.isArray(element) ? element : [element];
+      post({type:'reply', task:record.task, raw});
+    }, async (e, currentUser = user) => {
+      done();
+      if(!active())return;
+      if(e.code==='reply-timeout')return manual(e.message,{record,user:currentUser});
+      if(e.code!=='cloud-tool')return manual(e.message);
+      binding.step='正在纠正 Harness 云端工具调用';paint();
+      try {
+        if(!await adapter.stopCloudTurn(active,currentUser)) {
+          if(active())manual('检测到 Harness 云端工具调用，但未能停止当前生成。请先在网页停止生成，再继续当前任务。');
+          return;
+        }
+        if(active())post({type:'misroute',task:record.task});
+      } catch {if(active())manual('未能安全纠正 Harness 工具通道，已保留本地资料和草稿。');}
+    }, user, resumed);
+    if (!finished) binding.unwatch = unwatch;
+  }
+  function continueWaiting(binding, msg) {
+    if (state !== 'busy' || msg.task !== binding.task || binding.unwatch || binding.delivering) return;
+    const waiting = binding.waiting;
+    binding.waiting = null;
+    if (!waiting || waiting.record !== binding.transfer || waiting.record.transferId !== msg.transferId ||
+        waiting.record.delivery !== 'sent' || !binding.session) {
+      return manual('无法核实原消息，请检查当前对话。');
+    }
+    listen(binding,waiting.record,waiting.user,true);
+  }
   async function deliver(binding, msg) {
     if (!valid(binding) || state === 'paused') return;
     const initial = msg.draft !== undefined;
     const continuation = msg.continuation === true;
     // Duplicate messages while the first attempt is running must not alter its
     // state, abort its watcher, or create another adapter.send invocation.
-    if (binding.delivering) return;
+    if (binding.delivering) {
+      if (msg.task === binding.task && msg.transferId > binding.delivering.transferId) {
+        post({type:'delivery', task:msg.task, transferId:msg.transferId, status:'blocked'});
+        manual('上一条消息尚未确认，请核对当前对话后再继续回传。');
+      }
+      return;
+    }
     let record;
     if (continuation) {
       record = binding.transfer;
@@ -390,9 +436,11 @@
       const confirmed = record.delivery === 'sent';
       delivery(binding, record, confirmed ? 'sent' : 'unknown');
       if (!confirmed) manual('这份结果已经尝试发送，尚无法确认是否送达。请核对当前对话，不会自动重复发送。');
+      else if (!binding.unwatch) manual('这份结果已经送达，当前没有待接收的回复。请核对对话并使用已有结果。');
       return;
     }
     binding.delivering = record;
+    binding.waiting = null;
     binding.preparing=false;
     binding.hadTask=true;
     state = 'busy';
@@ -441,23 +489,7 @@
         if (binding.group === undefined) binding.group = null;
         binding.group = adapter.fold(user, '本地操作 ' + binding.steps + ' 项 · ' + msg.summary, binding.group);
       }
-      binding.step='正在等待 AI 回复';paint();
-      binding.unwatch = adapter.watchReply((raw, element) => {
-        if (!active()) return;
-        binding.lastReply = Array.isArray(element) ? element : [element];
-        post({type:'reply', task:msg.task, raw});
-      }, async e => {
-        if(!active())return;
-        if(e.code!=='cloud-tool')return manual(e.message);
-        binding.step='正在纠正 Harness 云端工具调用';paint();
-        try {
-          if(!await adapter.stopCloudTurn(active,user)) {
-            if(active())manual('检测到 Harness 云端工具调用，但未能停止当前生成。请先在网页停止生成，再继续当前任务。');
-            return;
-          }
-          if(active())post({type:'misroute',task:msg.task});
-        } catch {if(active())manual('未能安全纠正 Harness 工具通道，已保留本地资料和草稿。');}
-      }, user);
+      listen(binding,record,user);
     } catch (e) {
       if (active()) {
         binding.firstSend = false;
@@ -513,6 +545,7 @@
           }
           break;
         case 'send': deliver(binding, msg); break;
+        case 'wait-reply': continueWaiting(binding, msg); break;
         case 'manual-transfer':
           if (['prompt', 'result'].includes(msg.kind) && ['ready', 'blocked', 'unknown', 'sent'].includes(msg.delivery)) {
             rememberTransfer(binding, msg, msg.kind, msg.delivery);

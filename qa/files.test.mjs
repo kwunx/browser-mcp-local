@@ -82,6 +82,39 @@ function connect(root) {
     workspace.run('local_' + tool, args, {guard, approve});
 }
 
+test('单次磁盘读取无响应会退出忙碌状态，迟到结果不会覆盖新版本或重复写入',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const root=new Folder(),file=root.add('a.txt','new text'),run=connect(root);
+  const get=file.getFile.bind(file);let release,started;
+  const blocked=new Promise(resolve=>started=resolve);
+  file.getFile=()=>new Promise(resolve=>{release=resolve;started();});
+  const pending=assert.rejects(run('read',{path:'a.txt'}),{readTimeout:true});
+  await blocked;t.mock.timers.tick(60000);await pending;
+  file.getFile=get;
+  const fresh=await run('read',{path:'a.txt'});
+  release(new File(['old'],'a.txt'));
+  await new Promise(resolve=>setImmediate(resolve));
+  const result=await run('edit',{path:'a.txt',version:fresh.version,edits:[{old:'new',new:'saved'}]},()=>true);
+  assert.equal(result.written,true);assert.equal(file.streams,1);assert.equal(file.bytes.toString(),'saved text');
+});
+
+test('目录枚举无响应不能被当作空目录，单独批准写入的等待不设读取超时',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const root=new Folder(),file=root.add('a.txt','old'),run=connect(root);
+  for(const tool of ['overview','search','list']){
+    let started;
+    const blocked=new Promise(resolve=>started=resolve);
+    root.values=async function*(){started();await new Promise(()=>{});};
+    const pending=assert.rejects(run(tool,{path:'.',...(tool==='search'?{query:'old'}:{})}),{readTimeout:true});
+    await blocked;t.mock.timers.tick(60000);await pending;
+  }
+  const fresh=await run('read',{path:'a.txt'});
+  const saved=await run('edit',{path:'a.txt',version:fresh.version,edits:[{old:'old',new:'approved'}]},async()=>{
+    t.mock.timers.tick(600000);assert.equal(file.streams,0);return true;
+  });
+  assert.ok(saved.written);assert.equal(file.streams,1);
+});
+
 test('cached reads verify identity and content even when size and modification time match',async()=>{
   const root=new Folder(),file=root.add('hello.txt','hello'),workspace=new Workspace(root);
   const options={guard:async()=>{},approve:()=>assert.fail('unexpected approval')};
@@ -146,6 +179,46 @@ test('filename query does not require model turns per subdirectory and raw scans
   assert.equal(first.scanned,2000);assert.equal(first.entries.length,0);assert.equal(first.limits.scan,true);assert.ok(first.nextCursor);
   const second=await run('overview',{path:'.',cursor:first.nextCursor});
   assert.deepEqual(second.entries.map(x=>x.path),['docs/target.md']);assert.equal(second.truncated,false);
+});
+
+test('按文件名查找不打开无关文件，命中文件仍经内容检查，目录结果含分隔符不超限',async()=>{
+  const root=new Folder();let opened=0;
+  for(let i=0;i<16;i++){
+    const file=root.add('unrelated-'+i+'.txt','X'.repeat(700000));
+    const get=file.getFile.bind(file);
+    file.getFile=async()=>{opened++;return get();};
+  }
+  root.add('report-1.txt','password: demo');
+  root.add('report-2.txt','safe');
+  const run=connect(root);
+  const query=await run('overview',{path:'.',query:'REPORT'});
+  assert.equal(opened,0);assert.equal(query.truncated,false);
+  assert.deepEqual(query.entries,[{path:'report-2.txt',kind:'file'}]);
+  const longNames=new Folder();
+  for(let i=0;i<120;i++)longNames.add('文'.repeat(60)+i+'.txt','x');
+  const list=connect(longNames);let cursor;const names=[];
+  do {
+    const result=await list('overview',{path:'.',cursor});
+    assert.ok(Buffer.byteLength(JSON.stringify(result.entries))<=12*1024);
+    names.push(...result.entries.map(entry=>entry.path));cursor=result.nextCursor;
+  }while(cursor);
+  assert.equal(new Set(names).size,120);
+});
+
+test('海量不支持项或空目录不会使搜索无限扫描，列表可按原位置继续',async()=>{
+  const root=new Folder();
+  for(let i=0;i<5001;i++)root.add('ignored-'+i+'.exe','skip');
+  root.add('visible.txt','hello');
+  const run=connect(root);
+  const first=await run('list',{path:'.'});
+  assert.deepEqual(first.entries,[]);assert.equal(first.nextOffset,5000);
+  const second=await run('list',{path:'.',offset:first.nextOffset});
+  assert.deepEqual(second.entries,[{path:'visible.txt',kind:'file'}]);assert.equal(second.nextOffset,null);
+  const search=await run('search',{path:'.',query:'hello'});
+  assert.equal(search.truncated,true);assert.match(search.note,/5000/);
+  const dirs=new Folder();
+  for(let i=0;i<5001;i++)dirs.add('sub-'+i);
+  assert.equal((await connect(dirs)('search',{path:'.',query:'hello'})).truncated,true);
 });
 
 test('root README is returned before pages of directories, without creating probe files',async()=>{
@@ -258,6 +331,9 @@ test('pagination, result, scan count, UTF-8 and byte budgets', async () => {
   const scan = await connect(large)('search', {path: '.', query: 'missing'});
   assert.equal(scan.bytes, 10 * 1024 * 1024);
   assert.equal(scan.truncated, true);
+  const list=connect(large),page=await list('list',{path:'.'});
+  assert.equal(page.entries.length,10);assert.equal(page.nextOffset,10);
+  assert.deepEqual((await list('list',{path:'.',offset:page.nextOffset})).entries,[{path:'10.txt',kind:'file'}]);
 });
 
 async function prepare() {

@@ -1,6 +1,6 @@
 import {render} from './view.js';
 import {Workspace, validateSelection} from './workspace.js';
-import {requestWrite, fatal, ioError} from './files.js';
+import {requestWrite, fatal, ioError, waitForRead} from './files.js';
 import {Task} from './protocol.js';
 import {diagnostics} from './diagnostics.js';
 
@@ -47,7 +47,7 @@ function publish() {
 function receipt(msg,status,message='') {
   postUI({type:'action-result',operationId:msg.operationId,action:msg.action||msg.type,status,message,revision:uiRevision});
 }
-const remoteActions=new Set(['confirm','chooseAgain','cancel','disconnect','approve','reject','showManual','resume','manual','manualOnly','sendResult','returnHarness','back']);
+const remoteActions=new Set(['confirm','chooseAgain','cancel','disconnect','approve','reject','showManual','resume','manual','manualOnly','sendResult','waitReply','returnHarness','back']);
 function sameApproval(item,revision) {
   return !closed && screen==='approval' && pending===item && item?.active===task && uiRevision===revision && !reviewing;
 }
@@ -74,7 +74,7 @@ async function remoteApprove(msg) {
   const item=pending,expected=uiRevision,scope=root;
   if(!sameApproval(item,expected)){receipt(msg,'stale','审批已变化，本次操作未执行。');return;}
   let permission;
-  try {permission=await scope.queryPermission({mode:'readwrite'});}
+  try {permission=await waitForRead(scope.queryPermission({mode:'readwrite'}));}
   catch {permission='prompt';}
   if(root!==scope||!sameApproval(item,expected)){receipt(msg,'stale','审批已变化，本次操作未执行。');return;}
   if(permission!=='granted') {
@@ -121,7 +121,7 @@ async function handleUI(msg) {
     }
     if(msg.action==='approve'){await remoteApprove(msg);return;}
     if(msg.action==='confirm'&&(screen!=='confirm'||!selected)) {receipt(msg,'stale','访问范围已变化，请重新确认。');return;}
-    if(['manual','manualOnly','sendResult'].includes(msg.action)&&screen!=='manual') {receipt(msg,'stale','当前任务已变化，请查看抽屉后重新操作。');return;}
+    if(['manual','manualOnly','sendResult','waitReply'].includes(msg.action)&&screen!=='manual') {receipt(msg,'stale','当前任务已变化，请查看抽屉后重新操作。');return;}
     Promise.resolve(actions[msg.action](msg.value)).catch(e=>{
       diagnostics.record('owner-action',{status:'error',errorName:errorName(e),revision:uiRevision});
       const message='授权页未能完成操作，请查看当前状态后重试。';
@@ -274,27 +274,36 @@ async function start(question, byHand = false) {
   send({type:'send', task:task.id, text:transfer, transferId, draft:question});
   show('connected', '正在等待 AI 回复。');
 }
-function checkBinding(active, options = {}) {
+async function checkBinding(active, options = {}) {
   if (!active || task !== active || closed) throw fatal('本次任务已失效。');
   if (options.local) return;
-  const key = ++seq;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => checks.get(key)?.(false), 5000);
-    checks.set(key, ok => {
-      clearTimeout(timer);
-      checks.delete(key);
-      if (ok && task === active) resolve();
-      else reject(Object.assign(fatal('无法核实当前会话或原需求草稿。'),{preparation:!!active.preparing}));
+  // A background tab can miss one check. Retry only an unanswered probe,
+  // never an explicit denial, a file operation or a chat submission.
+  for (const wait of [5000, 10000]) {
+    const key = ++seq;
+    const ok = await new Promise(resolve => {
+      const timer = setTimeout(() => checks.get(key)?.(null), wait);
+      checks.set(key, response => {
+        clearTimeout(timer);
+        checks.delete(key);
+        resolve(response);
+      });
+      try { send({type:'check', seq:key, task:active.id,...(active.preparing?{phase:'prepare'}:{})}); }
+      catch { checks.get(key)?.(false); }
     });
-    send({type:'check', seq:key, task:active.id,...(active.preparing?{phase:'prepare'}:{})});
-  });
+    if (task !== active || closed) throw fatal('本次任务已失效。');
+    if (ok === true) return;
+    if (ok !== null) break;
+    diagnostics.record('check',{status:'timeout',elapsedMs:wait});
+  }
+  throw Object.assign(fatal('无法核实当前会话或原需求草稿。'),{preparation:!!active.preparing});
 }
 async function ask(active, proposal) {
   if (active !== task || pending) throw fatal('当前审批已失效。');
   const signature = JSON.stringify([proposal.tool, proposal.path, proposal.after]);
   if (active.denied.has(signature)) throw Error('用户已拒绝该修改。');
   const scope=root;let permission;
-  try {permission=await scope.queryPermission({mode:'readwrite'});}
+  try {permission=await waitForRead(scope.queryPermission({mode:'readwrite'}));}
   catch {permission='prompt';}
   if(closed||active!==task||pending||root!==scope)throw fatal('当前审批已失效。');
   return new Promise((resolve, reject) => {
@@ -331,7 +340,7 @@ function setTransfer(text,kind) {
 function announceTransfer() {
   if(task&&transfer)send({type:'manual-transfer',task:task.id,text:transfer,transferId,kind:transferKind,delivery});
 }
-function takeover(reason, requestDraft = latestUI?.requestDraft ?? document.getElementById('request')?.value) {
+function takeover(reason, requestDraft = latestUI?.requestDraft ?? document.getElementById('request')?.value, canWait = false) {
   paused = false;
   manual = true;
   manualReason = reason;
@@ -339,8 +348,17 @@ function takeover(reason, requestDraft = latestUI?.requestDraft ?? document.getE
   if(delivery==='submitted')delivery='unknown';
   status('manual', '手动接管');
   announceTransfer();
-  if (!pending) show('manual', reason, {busy:task?.running, requestDraft});
+  if (!pending) show('manual', reason, {busy:task?.running, requestDraft, canWait});
   focus(true);
+}
+
+function waitReply() {
+  if (!manual || !task || task.running || pending || !latestUI?.canWait || delivery !== 'sent') return;
+  manual=false;
+  manualReason='';
+  status('busy');
+  show('connected','正在继续等待本轮回复，未重新发送消息。');
+  send({type:'wait-reply',task:task.id,transferId});
 }
 
 function sendResult() {
@@ -384,7 +402,10 @@ async function receive(raw, fromManual = false, continueAutomatically = false) {
     }
     const summary = labels[req.tool] + ' · ' + (req.args.path||req.args.paths?.join('、'));
     send({type:'progress',text:'正在'+summary});
-    if (!manual) send({type:'fold',summary});
+    if (!manual) {
+      send({type:'fold',summary});
+      show('connected', '正在' + summary);
+    }
     let result, error;
     try {
       result = await active.workspace.run(req.tool, req.args, {
@@ -397,9 +418,13 @@ async function receive(raw, fromManual = false, continueAutomatically = false) {
       error = e.message;
     }
     if (active !== task) return;
-    const detail = error ? '失败 · ' + error : result.rejected ? '已拒绝' : '已完成';
-    logs = [...logs.slice(-79), summary + ' · ' + detail];
     setTransfer(active.result(req, result, error),'result');
+    const detail = error ? '失败 · ' + error : result.rejected ? '已拒绝' : result.cached ? '已复用' : '已完成';
+    logs = [...logs.slice(-79), summary + ' · ' + detail];
+    if (active.finishReason) {
+      const response = JSON.parse(transfer);
+      logs = [...logs.slice(-79), [response.error, active.finishReason].filter(Boolean).join(' ')];
+    }
     if (manual) {
       active.running=false;
       status('manual');
@@ -409,7 +434,7 @@ async function receive(raw, fromManual = false, continueAutomatically = false) {
     } else {
       delivery='sending';
       status('busy');
-      show('connected');
+      show('connected','正在回传本地工具结果。');
       send({type:'progress',text:'正在回传结果'});
       send({type:'send', task:active.id, text:transfer, transferId, summary:summary + ' · ' + detail});
       if (req.tool.startsWith('local_create') || ['local_edit','local_office_edit'].includes(req.tool)) minimize();
@@ -511,6 +536,7 @@ const actions = {
   manual:raw => task ? receive(raw, true, true) : start(raw, true),
   manualOnly:raw => task ? receive(raw, true) : start(raw, true),
   sendResult,
+  waitReply,
   async returnHarness() {
     try {
       const tab = await chrome.tabs.update(Number(params.get('tab')), {active:true});
@@ -566,14 +592,22 @@ port.onMessage.addListener(msg => {
     case 'start': start(msg.draft); break;
     case 'reply': if (task?.id === msg.task) receive(msg.raw); break;
     case 'misroute': correctRoute(msg.task); break;
-    case 'checked': checks.get(msg.seq)?.(msg.ok); break;
-    case 'manual': takeover(msg.reason); break;
+    case 'checked': checks.get(msg.seq)?.(msg.ok === true); break;
+    case 'manual': {
+      const canWait = !!task && !task.running && !pending && msg.task === task.id &&
+        msg.waitFor === transferId && delivery === 'sent';
+      if (canWait) diagnostics.record('delivery',{status:'timeout'});
+      takeover(msg.reason,undefined,canWait);
+      break;
+    }
     case 'delivery':
       if(!task||task.id!==msg.task||transferId!==msg.transferId||!['submitted','sent','blocked','unknown'].includes(msg.status))break;
       if(['submitted','unknown','sent'].includes(delivery)&&msg.status==='blocked')break;
       delivery=msg.status;
       diagnostics.record('delivery',{status:delivery});
-      if(delivery==='sent'&&!manual)show('connected','已发送'+(transferKind==='result'?'工具结果':'需求')+'，正在等待 AI 回复。');
+      if(delivery==='sent'&&!manual)show('connected',task.finishReason
+        ? task.finishReason + ' 已请 AI 根据现有资料回答，并说明未完成的部分。'
+        : '已发送'+(transferKind==='result'?'工具结果':'需求')+'，正在等待 AI 回复。');
       else if(manual&&!pending)show('manual',delivery==='submitted'||delivery==='unknown'
         ?'已尝试发送，但尚未确认是否送达。请核对 '+site+' 对话，扩展不会自动重发。':manualReason,
         {requestDraft:latestUI?.requestDraft,busy:!!task.running});

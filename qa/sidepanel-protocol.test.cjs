@@ -44,14 +44,14 @@ function fixture(options={}) {
     render:(state,actions)=>renders.push({state:{...state},actions}),Task,Workspace,
     validateSelection:handle=>{if(!handle||!['file','directory'].includes(handle.kind))throw Error('invalid selection');},
     requestWrite:handle=>{counts.permissions++;handle.permission='granted';return options.requestWrite?options.requestWrite(handle):Promise.resolve();},
-    ioError:error=>error,fatal:message=>Object.assign(Error(message),{fatal:true})};
+    waitForRead:operation=>operation,ioError:error=>error,fatal:message=>Object.assign(Error(message),{fatal:true})};
   env.window=env;
   env.showDirectoryPicker=async()=>{counts.pickers++;return scope;};
   env.showOpenFilePicker=async()=>{counts.pickers++;return [scope];};
   const context=vm.createContext(env);
   const source=fs.readFileSync(path.join(extension,'popup.js'),'utf8').replace(/^import .*;\n/gm,'');
   vm.runInContext(source,context,{filename:'popup.js'});
-  const api={env,scope,counts,options,broadcast,portSent,runtime,renders,events,focusedControls,
+  const api={env,scope,counts,options,broadcast,portSent,runtime,renders,events,focusedControls,timers,
     init:data=>portListener({type:'init',site:'Fixture',draft:'read hello.txt',composerKnown:true,...data}),
     port:message=>portListener(message),remote:message=>portListener({type:'ui-action',message}),
     legacy:message=>channel.onmessage({data:message}),lifecycle:name=>lifecycle.get(name)?.(),disconnect:()=>disconnectListener?.(),
@@ -121,6 +121,29 @@ test('owner publishes metadata via the existing document port; hello/bye preserv
   assert.equal(f.revision,revision);assert.equal(f.portSent.findLast(x=>x.type==='visibility').collapsed,false);
   assert.ok(f.portSent.some(x=>x.type==='visibility'&&x.collapsed));assert.equal(f.runtime.some(x=>x.active),false);
   for(const message of f.messages)assertMetadata(message);
+});
+
+test('后台页仅在未响应时重新核实会话，旧回执和明确拒绝不能放行',async()=>{
+  const f=await connected();
+  const checks=()=>f.portSent.filter(msg=>msg.type==='check');
+  const probe=f.run('checkBinding(task)');const original=checks()[0];
+  assert.equal(checks().length,1);
+  [...f.timers.values()].find(timer=>timer.ms===5000).fn();await flush();
+  assert.equal(checks().length,2);const current=checks()[1];
+  assert.notEqual(current.seq,original.seq);
+  f.port({type:'checked',seq:original.seq,ok:true});
+  assert.equal(f.run('checks.size'),1);
+  f.port({type:'checked',seq:current.seq,ok:true});await probe;
+  assert.equal(f.run('checks.size'),0);
+  const denied=f.run('checkBinding(task)');
+  f.port({type:'checked',seq:checks().at(-1).seq,ok:false});
+  await assert.rejects(denied,{fatal:true});assert.equal(checks().length,3);
+  const lost=f.run('checkBinding(task)');
+  [...f.timers.values()].find(timer=>timer.ms===5000).fn();await flush();
+  [...f.timers.values()].find(timer=>timer.ms===10000).fn();
+  await assert.rejects(lost,{fatal:true});assert.equal(checks().length,5);
+  assert.equal(f.run('checks.size'),0);assert.equal(f.counts.writes,0);
+  assert.equal(f.portSent.filter(msg=>msg.type==='send').length,1);
 });
 
 test('remote open-picker only prepares the owner; explicit select-and-connect grants and returns',async()=>{

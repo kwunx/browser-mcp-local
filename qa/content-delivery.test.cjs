@@ -181,6 +181,17 @@ test('继续回传不覆盖新草稿，blocked后可显式重试空框或同一�
   assert.deepEqual(await page.evaluate(() => appSent), [result]);
 });
 
+test('回复已消费后再次遇到相同投递，明确提示且不假装仍在监听',async t=>{
+  const {page,send,status,transfer,continuation,waitDelivery,reply}=await setup(t,true);
+  await page.locator('textarea').fill('');
+  await status('manual');await transfer();await status('busy');await continuation();await waitDelivery(2,'sent');
+  await reply('下一个请求');
+  await page.waitForFunction(()=>ownerMessages.some(m=>m.type==='reply'));
+  await send({type:'send',task,text:result,transferId:3,summary:'duplicate'});
+  await page.waitForFunction(()=>ownerMessages.some(m=>m.type==='manual'&&m.reason.includes('已经送达')),null,{timeout:2000});
+  assert.deepEqual(await page.evaluate(()=>appSent),[result]);
+});
+
 test('点击后确认不明不能重复发送，也不能由owner降回ready重新提交', async t => {
   const {page,status,transfer,continuation,waitDelivery} = await setup(t,true);
   await page.locator('textarea').fill('');

@@ -1,4 +1,4 @@
-import {validatePath,checkLocation,resolveEntry} from './files.js';
+import {validatePath,checkLocation,resolveEntry,waitForRead} from './files.js';
 
 const encoder=new TextEncoder();
 const pageBytes=12*1024, inspectBytes=8*1024*1024, scanLimit=2000, queueLimit=2000;
@@ -32,51 +32,53 @@ export class DirectoryView {
       for(const name of ['README.md','README','package.json','manifest.json','pyproject.toml','Cargo.toml','go.mod']) {
         await guard();
         try {
-          const file=await handle.getFileHandle(name,{create:false});
+          const file=await waitForRead(handle.getFileHandle(name,{create:false}));
           const path=args.path==='.'?file.name:args.path+'/'+file.name;
           validatePath(path,'file');
           await checkLocation(this.#root,path,file);
-          state.priority.push({handle:file,path,level:1,checked:false});state.probed.add(path);
-        } catch(error) {if(error.fatal)throw error;}
+          state.priority.push({handle:file,path,level:1});state.probed.add(path);
+        } catch(error) {if(error.fatal||error.readTimeout)throw error;}
       }
     }
     const entries=[];
-    let scanned=0,bytes=0,wireBytes=0,budgetReached=false;
+    let scanned=0,bytes=0,wireBytes=2,budgetReached=false,steps=0;
+    const query=state.query.toLocaleLowerCase();
     const reserve=size=>{
       if(size>inspectBytes||bytes+size>inspectBytes)throw Object.assign(Error('目录检查已达到本页字节上限。'),{budget:true,oversized:size>inspectBytes});
       bytes+=size;
     };
     while((state.pending||state.priority.length||state.head<state.queue.length)&&scanned<scanLimit&&entries.length<state.limit) {
-      await guard({local:scanned%32!==0});
+      await guard({local:steps++%32!==0});
       let item=state.pending||state.priority.shift();state.pending=null;
       if(!item) {
         const dir=state.queue[state.head];
         if(dir.path!=='.')await checkLocation(this.#root,dir.path,dir.handle);
         if(!dir.iterator)dir.iterator=dir.handle.values()[Symbol.asyncIterator]();
-        const next=await dir.iterator.next();
+        const next=await waitForRead(dir.iterator.next());
         if(next.done){state.head++;continue;}
         scanned++;state.totalScanned++;
         const handle=next.value,path=dir.path==='.'?handle.name:dir.path+'/'+handle.name;
         if(state.probed.has(path))continue;
         try{validatePath(path,handle.kind);}catch{continue;}
-        await checkLocation(this.#root,path,handle);
-        item={handle,path,level:dir.level+1,checked:false};
+        item={handle,path,level:dir.level+1};
       }
       const {handle,path,level}=item;
       await checkLocation(this.#root,path,handle);
-      if(handle.kind==='file'&&!item.checked) {
+      // A filename filter does not require opening unrelated files. Matching
+      // files still pass the full content checks before revealing their names.
+      const matches=!query||handle.name.toLocaleLowerCase().includes(query);
+      if(handle.kind==='file'&&!matches)continue;
+      const entry={path,kind:handle.kind};
+      const size=encoder.encode(JSON.stringify(entry)).length+(entries.length?1:0);
+      if(matches&&wireBytes+size>pageBytes) {state.pending=item;break;}
+      if(handle.kind==='file') {
         try {if(!await this.#inspect(handle,reserve,guard))continue;}
         catch(error) {
           if(!error.budget)throw error;
           if(error.oversized)continue;
           state.pending=item;budgetReached=true;break;
         }
-        item.checked=true;
       }
-      const matches=!state.query||handle.name.toLocaleLowerCase().includes(state.query.toLocaleLowerCase());
-      const entry={path,kind:handle.kind};
-      const size=encoder.encode(JSON.stringify(entry)).length;
-      if(matches&&wireBytes+size>pageBytes) {state.pending=item;break;}
       if(matches){entries.push(entry);wireBytes+=size;}
       if(handle.kind==='directory') {
         if(level>=state.depth)state.depthLimited=true;
