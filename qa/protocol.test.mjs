@@ -220,3 +220,24 @@ test('extract one explained tool object, but reject ambiguous blocks and stale t
   await assert.rejects(task.parse('```json\n'+raw+'\n```\n```json\n'+raw+'\n```'));
   await assert.rejects(task.parse('说明\n```json\n'+JSON.stringify(request(start()))+'\n```'));
 });
+
+test('创建 Python 文件严格保留转义正文，格式纠正有次数和额度限制',async()=>{
+  const task=start(),text='print("hello world")\n';
+  const create=request(task,{tool:'local_create_file',args:{path:'sample/hello.py',text}});
+  const malformed=JSON.stringify(create).replace('print(\\"hello world\\")','print("hello world")');
+  for(let i=1;i<=2;i++) {
+    await assert.rejects(task.parse(malformed),error=>error.code==='request-json');
+    const correction=task.formatCorrection();
+    assert.ok(correction.includes(task.id));assert.ok(correction.endsWith(task.question));
+    assert.ok(correction.includes(JSON.stringify(text)));assert.match(correction,new RegExp('第 '+i+' 次'));
+    assert.match(correction,/尚未执行/);
+  }
+  assert.throws(()=>task.formatCorrection(),/停止自动纠正/);
+  assert.deepEqual(await task.parse(JSON.stringify(create)),create);
+  const full=start();full.bytes=128*1024;
+  assert.throws(()=>full.formatCorrection(),/回传上限/);
+  const stale=start();
+  await assert.rejects(stale.parse(JSON.stringify(create)),/任务不匹配/);
+  assert.match(task.prompt,/文件正文必须放在合法 JSON 字符串/);
+  assert.match(task.prompt,/唯一的 ```json 代码块/);
+});

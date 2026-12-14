@@ -21,6 +21,7 @@
     nativeUser, nativeAssistant, chatgptUser, chatgptAssistant].join(',');
   const generating = '[data-stop-generating],button[aria-label="停止生成"],button[aria-label="Stop generating"],[data-testid="stop-button"],[data-composer-card] button[aria-label="停止"],[data-composer-card] button[aria-label="Stop"],form[data-chatgpt-composer] button[aria-label="停止"],form[data-chatgpt-composer] button[aria-label="Stop"]';
   const folded = new WeakMap();
+  const foldGroups = new Map();
   const acknowledged = new WeakMap();
   const sessionAnchors = new WeakMap();
   let nextSession = 0;
@@ -780,29 +781,71 @@
   }
 
   function fold(element, label, group) {
-    if (!element?.isConnected || folded.has(element)) return group;
-    const target = element.closest('article[data-testid^="conversation-turn-"]') || element;
-    if (folded.has(target)) { folded.set(element,folded.get(target)); return folded.get(target); }
+    if (!element?.isConnected) return group;
+    const previous=folded.get(element);
+    if(previous) { previous.sync();return previous.details; }
+    const article=element.closest('article[data-testid^="conversation-turn-"]');
+    // A site may put both sides of an exchange in one article. Folding a
+    // user question must leave the assistant's answer visible.
+    const target=article && [...article.querySelectorAll(messages)].every(node=>author(node)===author(element)) ? article : element;
+    if (folded.has(target)) { const record=folded.get(target);folded.set(element,record);record.sync();return record.details; }
     let details = group;
     if (!details?.isConnected) {
       details = document.createElement('details');
       const summary = document.createElement('summary');
       summary.style.cssText = 'cursor:pointer;font:13px/1.6 system-ui;color:inherit;padding:6px 12px;overflow-wrap:anywhere;';
       details.style.cssText = 'margin:6px 0;border-radius:10px;background:rgba(112,140,150,.1);';
+      details.dataset.localWorkspaceFold='';
       details.append(summary);
       target.before(details);
+      foldGroups.set(details,new Set());
     }
     details.firstElementChild.textContent = label;
     // Keep the original message where the chat framework mounted it.
     const display = target.style.display;
-    const sync = () => { target.style.display = details.open ? display : 'none'; };
+    const sync = () => {
+      if(target.isConnected && !details.isConnected)target.before(details);
+      target.style.display = details.open ? display : 'none';
+    };
     details.addEventListener('toggle', sync);
-    folded.set(element, details);
-    folded.set(target, details);
+    const record={details,sync};
+    folded.set(element, record);
+    folded.set(target, record);
+    foldGroups.get(details).add(target);
     sync();
     return details;
   }
 
-  globalThis.HarnessAdapter = { composer, read, session, pendingSession, onSend, send, watchReply, fold, intent, diagnostics, diagnosticTrace,
+  function foldHistory() {
+    if(transmitting)return;
+    for(const [details,targets] of foldGroups) {
+      for(const target of targets)if(!target.isConnected)targets.delete(target);
+      if(!targets.size){details.remove();foldGroups.delete(details);}
+      else for(const target of targets)folded.get(target).sync();
+    }
+    for(const node of timeline()) {
+      if(author(node)!=='user' || folded.has(node))continue;
+      const text=rawText(node);
+      if(!text)continue;
+      const question=originalQuestion(text);
+      let label=question || text;
+      // Historical protocol results need a short heading, never a huge JSON
+      // dump in the collapsed summary. The full message stays in place.
+      if(!question) {
+        let value=text;
+        const frame=value.match(/^(`{3,})text\n([\s\S]*)\n\1$/);
+        if(frame)value=frame[2];
+        try {
+          const result=JSON.parse(value);
+          if(result.version===1&&typeof result.taskId==='string'&&typeof result.tool==='string'&&result.tool.startsWith('local_'))
+            label='本地工具结果 · '+result.tool;
+        } catch { /* Ordinary user message. */ }
+      }
+      label=label.replace(/\s+/g,' ').trim();
+      fold(node,'用户消息 · '+(label.length>100?label.slice(0,100)+'…':label));
+    }
+  }
+
+  globalThis.HarnessAdapter = { composer, read, session, pendingSession, onSend, send, watchReply, fold, foldHistory, intent, diagnostics, diagnosticTrace,
     wireText, originalQuestion, restoreDraft, readyDraft, stopCloudTurn };
 })();

@@ -299,3 +299,38 @@ test('连续对话遇到慢页面和后台计时延迟',async t=>{
     assert.deepEqual(await outcome(),{replies:['正常回答'],failures:[],clicks:1});
   });
 });
+
+test('历史用户消息补折叠，保留展开选择并修复重挂载和缺失折叠控件',async t=>{
+  const {context,close}=await launch(path.join(__dirname,'runtime-sample'));t.after(close);
+  const page=await context.newPage();
+  await page.setContent(`<main data-conversation-id="history">
+    <div data-chat-flow-kind="user" id="old"><div data-message-bubble>这是本地工作区任务。\n许多协议说明\n用户需求：梳理项目用途</div></div>
+    <div data-chat-flow-kind="assistant-step" data-chat-group-part="response">AI 答案</div>
+    <article data-testid="conversation-turn-mixed"><div data-message-author-role="user">以前的普通问题</div><div data-message-author-role="assistant">保留可见的答案</div></article>
+    <div data-message-author-role="user" id="large"></div>
+  </main><textarea data-composer-input>未发送的草稿</textarea>`);
+  await page.locator('#large').evaluate(node=>node.textContent='长问题'.repeat(500));
+  await page.addScriptTag({path:path.resolve(__dirname,'../harness-local/extension/adapter.js')});
+  await page.evaluate(()=>HarnessAdapter.foldHistory());
+  assert.equal(await page.locator('details').count(),3);
+  assert.match(await page.locator('summary').first().textContent(),/梳理项目用途/);
+  assert.ok((await page.locator('summary').last().textContent()).length<120);
+  assert.equal(await page.locator('[data-message-author-role="assistant"]').isVisible(),true);
+  assert.equal(await page.locator('textarea').inputValue(),'未发送的草稿');
+  await page.locator('summary').first().click();
+  await page.evaluate(()=>HarnessAdapter.foldHistory());
+  assert.equal(await page.locator('#old').isVisible(),true,'periodic scan preserves manual expansion');
+  await page.locator('details').first().evaluate(node=>node.remove());
+  await page.evaluate(()=>HarnessAdapter.foldHistory());
+  assert.equal(await page.locator('details').count(),3);
+  assert.equal(await page.locator('#old').isVisible(),true,'restored control keeps open state');
+  await page.locator('#old').evaluate(node=>{
+    const replacement=node.cloneNode(true);replacement.style.display='';node.replaceWith(replacement);
+  });
+  await page.evaluate(()=>HarnessAdapter.foldHistory());
+  assert.equal(await page.locator('details').count(),3,'discard orphan control for replaced message');
+  assert.equal(await page.locator('#old').isVisible(),false,'remounted historical message is folded');
+  await page.locator('main').evaluate(node=>node.innerHTML='<div data-message-author-role="user">另一个会话的问题</div>');
+  await page.evaluate(()=>HarnessAdapter.foldHistory());
+  assert.equal(await page.locator('details').count(),1);
+});

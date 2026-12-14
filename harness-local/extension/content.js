@@ -254,7 +254,7 @@
   function check() {
     if (link && !valid(link)) end('会话已变化，请重新连接。');
     if (!inScope()) host.remove();
-    else place();
+    else { place();adapter.foldHistory(); }
   }
   function setTask(binding, task) {
     if (binding.task === task) return;

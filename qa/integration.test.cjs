@@ -232,7 +232,7 @@ test('离线扩展 · 取消、停止 Worker、自动读搜、逐项审批、追
   assert.equal(text, 'hello world\n');
   await page.waitForFunction(() => document.querySelector('main summary:last-of-type') &&
     [...document.querySelectorAll('main summary')].some(s => s.textContent.includes('本地操作 3 项')));
-  assert.equal(await page.locator('main details').count(), 2);
+  assert.equal(await page.locator('main details').count(), 3, 'historical ordinary question, current question and grouped local operations');
   const edit = (old, replacement) => req('local_edit', {path,version,edits:[{old,new:replacement}]});
   await reply(edit('world','discard'));
   await button(popup, 'reject').click();
@@ -822,4 +822,78 @@ test('普通工作区标签页收起为悬浮球，原授权和审批保持有�
   assert.equal(JSON.parse(await waitSent(3)).result.written,true);
   assert.equal(await read(owner),'hello companion\n');
   await chatCDP.detach();
+});
+
+for(const site of ['Harness','ChatGPT']) {
+test(`${site} 连续梳理项目后创建 sample/hello.py，格式自动纠正后审批、回读并折叠历史`,async t=>{
+  const html=fs.readFileSync(path.join(__dirname,site==='Harness'?'harness-fixture.html':'chatgpt-current-fixture.html'),'utf8');
+  const {page,input,open,grant,waitSent,reply,button,sent}=await setup(t,html,site==='Harness'?url:'https://chatgpt.com/c/create-test');
+  // Already-rendered conversation must be folded without reconnecting it.
+  await page.evaluate(()=>{add('user','以前发送的很长问题');add('assistant','以前的回答');});
+  await page.waitForFunction(()=>document.querySelector('details summary')?.textContent.includes('以前发送'));
+  const owner=await open('梳理本地项目主要是做什么的',true);
+  await grant(owner,'directory');await waitSent(1);
+  await reply('这是一个本地文件助手项目。');await page.waitForTimeout(850);
+  await input.fill('罗列一下项目结构');await input.press('Enter');await waitSent(2);
+  await reply('项目包含 sample 文件夹。');await page.waitForTimeout(850);
+  await owner.evaluate(async()=>{await folder.getDirectoryHandle('sample',{create:true});});
+  await input.fill('在本地项目 sample 新增 hello.py，只打印 hello world');await input.press('Enter');
+  const req=requests(await waitSent(3)),text='print("hello world")\n';
+  // A valid model JSON can become invalid after ordinary Markdown paragraph
+  // rendering consumes backslash-escaped punctuation. Code blocks preserve it.
+  const original=JSON.stringify(req('local_create_file',{path:'sample/hello.py',text}));
+  assert.doesNotThrow(()=>JSON.parse(original));
+  const displayed=original.replace(/\\"/g,'"');
+  const exists=()=>owner.evaluate(async()=>{
+    try {await (await folder.getDirectoryHandle('sample')).getFileHandle('hello.py');return true;}
+    catch(error){if(error.name==='NotFoundError')return false;throw error;}
+  });
+  await page.evaluate(({displayed,site})=>{
+    const node=add('assistant',displayed);
+    const body=node.querySelector(site==='Harness'?'[data-response]':'[data-response-body]');
+    const paragraph=document.createElement('p');paragraph.textContent=displayed;body.replaceChildren(paragraph);
+  },{displayed,site});
+  const correction=await waitSent(4);
+  assert.match(correction,/提取后不是可解析的 JSON/);
+  assert.match(correction,/```json/);
+  assert.equal(await exists(),false);
+  assert.equal(await button(owner,'approve').count(),0,'malformed request cannot ask for approval or create a file');
+  await page.evaluate(({raw,site})=>{
+    const node=add('assistant',raw);
+    const body=node.querySelector(site==='Harness'?'[data-response]':'[data-response-body]');
+    const pre=document.createElement('pre'),code=document.createElement('code');
+    code.textContent=raw;pre.append(code);body.replaceChildren(pre);
+  },{raw:JSON.stringify(req('local_create_file',{path:'sample/hello.py',text})),site});
+  await button(owner,'approve').waitFor();assert.equal(await exists(),false);
+  await button(owner,'approve').click();
+  assert.equal(JSON.parse(await waitSent(5)).result.created,true);
+  assert.equal(await owner.evaluate(async()=>
+    (await (await (await folder.getDirectoryHandle('sample')).getFileHandle('hello.py')).getFile()).text()),text);
+  await reply(req('local_read',{path:'sample/hello.py'}));
+  assert.equal(JSON.parse(await waitSent(6)).result.text,text);
+  await reply('已创建 sample/hello.py，打印 hello world。');await page.waitForTimeout(850);
+  assert.equal((await sent()).length,6,'no duplicate requests');
+  assert.equal(await button(owner,'manual').count(),0);
+  const userSelector=site==='Harness'?'[data-chat-flow-kind="user"]':'[data-accepted-prompt-id]';
+  assert.ok((await page.locator(userSelector).count())>=7);
+  for(const node of await page.locator(userSelector).all())assert.equal(await node.isVisible(),false,'every sent question/result is folded');
+});
+}
+
+test('JSON 格式连续纠正两次仍失败才转手动接管，不创建任何文件',async t=>{
+  const {page,open,grant,waitSent,reply,button,sent}=await setup(t);
+  const owner=await open('在本地文件夹新增 hello.py',true);await grant(owner,'directory');
+  const req=requests(await waitSent(1));
+  for(let i=0;i<3;i++) {
+    await reply(JSON.stringify(req('local_create_file',{path:'hello.py',text:'print("hello world")\n'})).slice(0,-1));
+    if(i<2)assert.match(await waitSent(i+2),/格式纠正/);
+  }
+  await button(owner,'manual').waitFor();
+  assert.match(await owner.locator('body').innerText(),/连续解析失败/);
+  await page.waitForTimeout(750);assert.equal((await sent()).length,3);
+  assert.equal(await owner.evaluate(async()=>{const names=[];for await(const name of folder.keys())names.push(name);return names.join(',');}),'welcome.js');
+  assert.equal(await owner.locator('#workspace').getAttribute('aria-busy'),'false');
+  await owner.locator('#request').fill(JSON.stringify(req('local_create_file',{path:'hello.py',text:'print("hello world")\n'})));
+  await button(owner,'manual').click();await button(owner,'reject').click();
+  assert.equal(JSON.parse(await waitSent(4)).result.rejected,true,'manual recovery still requires approval and honors rejection');
 });

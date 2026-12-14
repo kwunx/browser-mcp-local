@@ -447,6 +447,15 @@ async function receive(raw, fromManual = false, continueAutomatically = false) {
       status('opening', e.message);
       show('error', e.message);
       focus();
+    } else if (!fromManual && e.code === 'request-json') {
+      try {
+        setTransfer(active.formatCorrection(),'result');delivery='sending';
+        diagnostics.record('delivery',{status:'correcting'});
+        logs=[...logs.slice(-79),'网页工具 JSON 提取后无法解析，正在请求用代码块重新输出；尚未执行文件操作'];
+        status('busy');show('connected','正在请 AI 修正工具 JSON 格式。');
+        send({type:'progress',text:'正在纠正工具 JSON 格式'});
+        send({type:'send',task:active.id,text:transfer,transferId,summary:'工具 JSON 格式纠正'});
+      } catch(error) {active.running=false;takeover(error.message);}
     } else {
       active.running = false;
       takeover(e.message);
